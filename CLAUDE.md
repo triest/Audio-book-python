@@ -173,6 +173,16 @@ Yandex SpeechKit (`run_yandex`, флаг `smart_emotion`) — более ран�
 
 ## Жёсткие правила (не нарушать без явного запроса пользователя)
 
+- **Исправления TTS обязательно проверять на свежем результате через реальный
+  путь запуска GUI.** На этой установке `run_gui.bat` запускает
+  `.venv\Scripts\python.exe _app\fb2_reader_gui.py`, поэтому рабочие правки
+  должны находиться в `_app/` (а не только в корне, архиве или собранном exe).
+  После правки выполнить новый синтез проблемного фрагмента/главы через GUI и
+  сравнить распознавание полученного WAV с текстом FB2, проверяя повторы,
+  пропуски и замены слов. Старые WAV, ASR-расшифровки и накопленные логи не
+  подтверждают исправление; фиксировать время свежего результата и явно
+  сообщать, если GUI-прогон или повторная сверка не состоялись.
+
 - **Никакого Docker.** Пользователь явно и окончательно отказался от Docker для
   CosyVoice3 (`docker/cosyvoice3/` — исторический артефакт, не развивается) —
   все движки запускаются как обычные Windows-подпроцессы в своих venv.
@@ -406,6 +416,19 @@ pymorphy3 (`_guess_name_gender`), пол голоса — по пометке "(
   Цель — чтобы не приходилось вручную чинить слова по одному (forced_stress_words.json — лишь запасной выход).
 
 ## Рассмотренные и отложенные TTS-движки
+
+### Повторный мониторинг 28 ноября 2026
+
+- **ZONOS3-Mini** (анонс 09.11.2026): наблюдать, приоритет отдельного Windows-прототипа. Русский указан, веса Apache-2.0; есть HTTP/Python и ggml/GGUF/CUDA. Ограничение Linux-only у Zonos2 не переносить на Zonos3: Windows-сборка зависит от toolchain и backend operators, работоспособность здесь не проверена. Источники: https://github.com/Zyphra/ZONOS3-Mini , https://huggingface.co/Zyphra/ZONOS3-Mini .
+- **Qwen Ru-Stress-CF**: рекомендовать к экспериментальному прототипу, не включать основным. Это Base + voice_clone, а текущий сервис использует CustomVoice + custom_voice. Нужен перевод клиентского + перед гласной в U+0301 после неё. Автор сообщает 96% выполнения противослoварных ударений по автоматическому детектору; глава и Windows здесь не проверены. Apache-2.0 адаптера не снимает отмеченных автором вопросов к biggest-ru-book и исследовательскому meter2. Источник: https://huggingface.co/siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf .
+- **MOSS-TTS-Nano** (10.04.2026; ONNX 17.04): наблюдать как ранее пропущенный лёгкий вариант с русским, Python/serve/Gradio и chunking. Проверить Windows text frontend (pynini/WeTextProcessing), CUDA и целую главу; код LICENSE Apache-2.0, лицензии весов/токенизатора сверять отдельно. https://github.com/OpenMOSS/MOSS-TTS-Nano .
+- **KittenTTS 2**: рекомендовать отдельный прототип Windows/venv/CUDA; до основного режима нужны глава против Silero и проверка Stellon Labs Community License весов (код Apache-2.0). Коммерческий сценарий включает регистрацию у правообладателя и пороги выручки/финансирования. https://github.com/KittenML/KittenTTS .
+- **Fish Drama 3**: отложить для текущей нативной Windows-интеграции из-за 35B-A3B и тяжёлого serving. Уточнение прежнего мониторинга: README теперь указывает Fish Audio Community License для текущего кода/весов, Research License отдельно для S2-Pro. Не считать 3B active размером всех весов. https://github.com/fishaudio/fish-speech .
+- **Chatterbox Multilingual V3**: отложить — официальный README прямо подтверждает retirement и отсутствие сопровождения с августа 2026 (в прошлом запуске URL не открывался). https://github.com/resemble-ai/chatterbox .
+- **Tontaube V1.1**: отложить — в официальной карточке семь языков без русского; long-form и компактная квантизация сами по себе не делают модель подходящей. https://huggingface.co/TontaubeAI/TontaubeV1.1 .
+- **ttsapi.ru / iVox Studio**: отложить до подтверждения восстановления сервиса, выдачи новых ключей и оплаты из РФ. На официальных страницах 28.11 видны сообщения об утрате базы/API-ключей (ttsapi.ru) и технических работах/возврате балансов (iVox). Наличие документации не считать проверкой живого API.
+
+Приоритет обновлений: проверить F5-TTS 1.2.0 (26.11) изолированно, включая совместимость tools/patch_f5_inference.py; ruaccent 1.6.0 (23.11) только в окружениях, где он используется; DashScope 2.1.2 (27.11) после проверки legacy API и доступности оплаты. Silero VAD 6.3 (23.11) уже установлен в основном venv и закреплён в install.bat. Изменения зависимостей — исключительно через install.bat; ESpeech RL-V2 и рабочие окружения в ходе мониторинга не менялись.
 
 - **OmniVoice** (open-source, 600+ языков, клонирование голоса + описание
   голоса текстом) — статья с русскоязычным бенчмарком:
@@ -778,3 +801,27 @@ Silero в ~0,4 % кусков выдаёт гул («ммм» вместо «н�
 - **VoxCPM2**: a separate venv, service on port 5014, and GUI mode exist. A health request was checked, but a full chapter and Russian stress comparison were not completed. Use `tts-engine-validation/SKILL.md` before promoting it.
 
 The reusable validation workflow is documented in `tts-engine-validation/SKILL.md`.
+
+## Повторный мониторинг TTS — 29 ноября 2026
+
+Проверены заново официальные GitHub/Hugging Face/PyPI, Habr (включая snakers4), GitHub snakers4, публичная лента Telegram Silero News, публикации arXiv и страницы облачных API/регистрации/оплаты. Живой синтез, регистрация и платежи не выполнялись. Версии пакетов сверены с dist-info локальных venv, последние — с PyPI JSON API. Исходники и install.bat в этом проходе не менялись.
+
+- **Libra-TTS (Ekam, 0.3B)** — рекомендовать отдельный экспериментальный прототип. Карточка обновлена 28.11.2026, русский входит в 16 языков; автор заявляет Windows/Linux PyTorch CUDA и ONNX CPU, Python API, стили и обработку длинного текста. Apache-2.0. Авторский русский WER 3.85% против 4.69% у Qwen3 1.7B — на коротком тесте, не сравнение с Silero и не проверка главы. Поддержка явных ударений и работа в проекте не доказаны. Источники: https://huggingface.co/Ekam/Libra-TTS , https://github.com/ekambrar100/Libra-TTS .
+- **Shtorm-VoxCPM2-RU** — рекомендовать прототип на существующей архитектуре VoxCPM, без замены основной модели. HF modified 06.10.2026, Apache-2.0; merged LoRA понимает + перед гласной, но автор требует normalize=False, числа словами, не размечать односложные слова и ё. Формальных метрик нет; Windows и глава не проверены. https://huggingface.co/ArtShtorm/Shtorm-VoxCPM2-RU .
+- **Andreevai/f5-tts-russian-emotional** — наблюдать. HF modified 27.10.2026; 350M, русский, + ударения, Python/CUDA, MIT в карточке. Нужны проверка лицензии всех компонентов, голоса на повествовании и полной главы; ESpeech не заменять. https://huggingface.co/Andreevai/f5-tts-russian-emotional .
+- **Supertonic 3** — рекомендовать к отдельному прототипу быстрого резерва. HF modified 18.05.2026, 31 язык включая русский, ONNX/Python, код MIT / веса OpenRAIL-M. CUDA provider и native Windows, явные ударения, длинная русская глава здесь не проверены. https://huggingface.co/Supertone/supertonic-3 .
+- **sanoTTS** — отложить как основной движок аудиокниг. HF modified 26.11.2026, GPL-3.0, русский есть в browser bundle; русский Python/Windows путь и качество главы не подтверждены. Английские оценки не переносить на русский. https://huggingface.co/ampixa/sanoTTS .
+- **Higgs TTS 3** — наблюдать; research/non-commercial license содержит отдельный Creator Use Grant для аудиокниг с attribution, но embedding в приложение/API требует отдельной лицензии. Нельзя считать весь стек свободно коммерческим. https://huggingface.co/bosonai/higgs-tts-3-4b .
+- **OmniVoice** — наблюдать: Python/Gradio и 600+ языков, код Apache-2.0, веса CC-BY-NC; Windows/глава не приняты. https://huggingface.co/k2-fsa/OmniVoice .
+- **SaluteSpeech старый API** — не интегрировать. Уведомление от 26.11.2026: работает до 30.11.2026 включительно, после запросы не обрабатываются. Это дополняет прежнее закрытие регистрации 15.07.2026. **Cloud.ru SaluteSpeech** — наблюдать отдельно: официальный каталог и регистрация существуют; тип API, лимиты, действующий доступ нового аккаунта и оплата этим пользователем не проверены. Каталог выводит 0.41 RUB/1M входных токенов, что нельзя считать ценой за символы без проверки тарифной единицы. https://developers.sber.ru/docs/ru/policies/salutespeech-agreement , https://cloud.ru/products/evolution-ai-factory/catalog-foundation-models?type=tts%7Caudio-to-text .
+- **Yandex LiveTTS** — рекомендовать прототип внутри Yandex после согласования GUI. API v3, новые голоса/амплуа с 24.09.2026; speed 0.9–1.2 с 05.11.2026. Проект использует v1: недостаточно поменять имя модели. LiveTTS не возвращает word_timings; голоса general несовместимы; доступность остальных настроек сверять с API. Оплата картами банков РФ подтверждается официальной billing-инструкцией, live-запрос не проверялся. https://aistudio.yandex.ru/ru/docs/speechkit/tts/models , https://aistudio.yandex.ru/ru/docs/speechkit/release-notes-tts .
+- **Уточнения версий:** F5 установлен 1.1.22, latest 1.2.0 (26.11), локальный patch_f5_inference.py требует регрессии; ruaccent 1.5.8.3 → 1.6.0 (23.11), dashscope 1.27.5 → 2.1.2 (27.11), coqui 0.27.5 → 0.28.0 (19.10, меняет инициализацию). Piper 1.8.0 / VoxCPM 2.0.3 / Kokoro runtime 0.9.4 / stress 1.5 / VAD 6.3 уже актуальны. tiny-voca-ru latest 0.2.3 от 25.11 (ранее записана 0.2.1).
+- **Различать версии:** GitHub Silero tag v5.6 от 4 июня — SAPI release с v5_5_ru, а актуальная акустическая модель проекта v5_6_ru подтверждена README и Habr 15.10.2026. HF lastModified — дата изменения репозитория, не обязательно релиза весов. MOSS v1.5 анонсирован 26.05, хотя HF modified 28.11; не называть это новым релизом модели.
+
+Порядок: проверка F5 1.2.0 с ESpeech; A/B существующих Vox/Kokoro против Silero; Shtorm-VoxCPM2-RU и Libra; Yandex LiveTTS; затем Kitten2/Qwen Ru-Stress-CF/MOSS/FireRed. Перед новой интеграцией согласовать формат GUI. Все пакеты, модели и GPU runtime — только install.bat; CUDA автоматически, состояния GUI централизованно, SERVICE_VERSION + expected в _app/gui_shared.py, обе копии CV3 и остановка старого процесса. Решения выше не являются разрешением автоматически обновлять основной стек.
+
+### Проверка обновления F5-TTS — 29 ноября 2026
+
+- Официальный релиз **1.2.0** от 26.11.2026 исправляет точность RoPE/шага интегратора при инференсе, расширение positional embeddings и восстановление CUDA device detection; в промежуточном релизе **1.1.23** (26.11) отдельно исправлены скорость коротких текстов и выбор устройства. Источник: https://github.com/SWivid/F5-TTS/releases .
+- Пакет `.venv_cosyvoice` обновлён до 1.2.0 через узкий `install.bat f5` с `--no-deps`; Torch и Torchaudio остались `2.11.0+cu126`, `torch.cuda.is_available()` вернул `True`. Локальный inference-import patch применился, импорты `f5_tts.infer.utils_infer`, `DiT` и `CFM` завершились успешно.
+- Живой синтез после обновления и запуск через GUI не подтверждены: компьютерное управление окном вернуло `GetCursorPos failed: Access denied (0x80070005)` дважды. До A/B предисловия «Пепла победы» в GUI качество обновлённой цепочки не оценено. ESpeech-сервисный код и веса не менялись; F5-Russian остаётся отложенным из-за ненадёжного управления русскими ударениями. После обновления F5 уже работающий процесс на порту 5011 требуется перезапустить перед новой озвучкой.

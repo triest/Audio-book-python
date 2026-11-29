@@ -52,6 +52,7 @@ if not defined INSTALL_LOG_TEE (
 )
 
 if defined AUDIOBOOK_INSTALL_KOKORO_ONLY goto :kokoro_only
+if /i "%~1"=="f5" goto :f5_only
 
 echo ===============================================
 echo   FB2 Audiobook Reader - installing dependencies
@@ -464,7 +465,7 @@ rem it builds using .venv_cosyvoice directly, which does have them.
 rem Keep the already verified Torch/CUDA build intact. F5-TTS declares many
 rem training/UI/ASR dependencies; the inference runtime list above is the
 rem only set used by ESpeech when a reference transcript is present.
-"%CV_PY%" -m pip install "f5-tts==1.1.22" huggingface_hub --no-build-isolation --no-deps
+"%CV_PY%" -m pip install "f5-tts==1.2.0" huggingface_hub --no-build-isolation --no-deps
 "%CV_PY%" _app\tools\patch_f5_inference.py
 if errorlevel 1 echo WARNING: could not apply the F5-TTS inference import optimization.
 rem ESpeech is the selected engine: prefetch only its 2.7 GB checkpoint and
@@ -775,6 +776,21 @@ if exist "%~dp0.venv_kokoro\Scripts\python.exe" (
 echo.
 
 goto :done
+:f5_only
+rem Update only F5-TTS in the existing ESpeech environment. Preserve the
+rem installed CUDA Torch/Torchaudio and every ESpeech model/runtime dependency.
+set "CV_PY=%~dp0.venv_cosyvoice\Scripts\python.exe"
+if not exist "%CV_PY%" (
+    echo CosyVoice/ESpeech environment is missing. Run install.bat first.
+    exit /b 1
+)
+"%CV_PY%" -m pip install "f5-tts==1.2.0" --no-build-isolation --no-deps
+if errorlevel 1 exit /b 1
+"%CV_PY%" _app\tools\patch_f5_inference.py
+if errorlevel 1 exit /b 1
+"%CV_PY%" -c "import importlib.metadata as m; import torch, torchaudio; print('F5-TTS',m.version('f5-tts'),'| Torch',torch.__version__,'| Torchaudio',torchaudio.__version__,'| CUDA',torch.cuda.is_available())"
+if errorlevel 1 exit /b 1
+exit /b 0
 
 :restore_kokoro_ort_cpu
 rem Offline fallback: reuse the Python 3.11 CPU ONNX Runtime and NumPy already
