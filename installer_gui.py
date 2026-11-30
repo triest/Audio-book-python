@@ -18,6 +18,7 @@ MODEL_CHOICES = {
     "kokoro": ("Kokoro-RU", "Русская локальная модель; отдельное окружение.", True),
     "libra": ("Libra-TTS", "Локальный режим; установщик выберет CUDA или ONNX/CPU backend.", False),
     "shtorm": ("Shtorm VoxCPM2-RU", "Отдельный режим; русская модель хранится отдельно.", False),
+    "supertonic": ("Supertonic 3", "Отдельный ONNX-режим; устанавливает модель и выбирает доступный backend.", False),
     "qwen": ("Qwen3-TTS (локальный)", "Отдельное Python-окружение и локальные веса.", False),
     "cosyvoice3": ("CosyVoice3", "Большое отдельное окружение и веса модели.", False),
     "llm": ("Локальный LLM", "Для Smart Emotion и кнопки «Спросить LLM».", False),
@@ -55,7 +56,7 @@ class InstallerWindow:
 
         choices = ttk.LabelFrame(body, text="Дополнительные TTS-модели", padding=12)
         choices.pack(fill="x")
-        for key in ("voxcpm", "kokoro", "libra", "shtorm", "qwen"):
+        for key in ("voxcpm", "kokoro", "libra", "shtorm", "supertonic", "qwen"):
             self._show_choice(choices, key)
 
         optional = ttk.LabelFrame(body, text="Дополнительные компоненты", padding=12)
@@ -67,7 +68,7 @@ class InstallerWindow:
             body,
             text=(
                 "Установка может занять долгое время и скачать несколько гигабайт. "
-                "Supertonic пока не предлагается: сначала нужно подтвердить качество ударений на главе книги."
+                "Для Shtorm автоматически устанавливается VoxCPM2 runtime, если его ещё нет."
             ),
             wraplength=760,
             justify="left",
@@ -175,6 +176,7 @@ class InstallerWindow:
         for key, arg, label in (
             ("libra", "libra", "Libra-TTS"),
             ("shtorm", "voxcpm-shtorm", "Shtorm VoxCPM2-RU"),
+            ("supertonic", "supertonic", "Supertonic 3"),
             ("qwen", "qwen", "Qwen3-TTS"),
         ):
             if key in selected:

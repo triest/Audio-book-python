@@ -24,6 +24,7 @@ if /i "%~1"=="--list-models" (
     echo kokoro
     echo libra
     echo shtorm
+    echo supertonic
     echo qwen
     echo cosyvoice3
     echo llm
