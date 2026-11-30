@@ -192,8 +192,16 @@ if errorlevel 1 (
     "%VENV_PY%" -m pip install --upgrade torch torchaudio --index-url https://download.pytorch.org/whl/cu126
     if errorlevel 1 "%VENV_PY%" -m pip install --upgrade torch torchaudio --index-url https://download.pytorch.org/whl/cu130
 )
+rem A cold Python 3.14 environment otherwise compiles thousands of PyTorch
+rem modules on the first Silero REST launch (measured at ~150 s); importing
+rem once here populates __pycache__, reducing the later import to a few seconds.
+echo Preparing PyTorch for faster Silero startup ^(one-time cache warm-up^)...
+"%VENV_PY%" -c "import torch; print('PyTorch cache ready (' + torch.__version__ + ')')"
+if errorlevel 1 echo WARNING: PyTorch cache warm-up failed - first Silero startup may take longer.
 "%VENV_PY%" -m pip install silero omegaconf
 if errorlevel 1 goto :warn_partial
+"%VENV_PY%" -m pip install silero-vad==6.3
+if errorlevel 1 echo WARNING: Silero VAD v6.3 failed to install - VAD trimming will be unavailable.
 
 rem Silero via a separate REST service (SSML pauses, optional)
 "%VENV_PY%" -m pip install fastapi uvicorn num2words
@@ -698,6 +706,8 @@ if errorlevel 1 (
     echo engine may not work. You can try running install.bat again.
 ) else (
     "%CV3_PY%" -m pip install num2words huggingface_hub
+    "%CV3_PY%" -m pip install silero-vad==6.3
+    if errorlevel 1 echo WARNING: Silero VAD v6.3 failed to install in the ASR environment - ASR repair will run without VAD hints.
     copy /Y "cosyvoice3_rest_service.py" "CosyVoice3\cosyvoice3_rest_service.py" >nul
     "%CV3_PY%" -m pip check >nul
     if errorlevel 1 echo WARNING: dependency check found conflicts in the CosyVoice3 environment.
@@ -834,23 +844,12 @@ if not exist "%CV_PY%" (
 )
 "%CV_PY%" -m pip install "f5-tts==1.2.0" --no-build-isolation --no-deps
 if errorlevel 1 exit /b 1
-
 "%CV_PY%" _app\tools\patch_f5_inference.py
 if errorlevel 1 exit /b 1
 "%CV_PY%" -c "import importlib.metadata as m; import torch, torchaudio; print('F5-TTS',m.version('f5-tts'),'| Torch',torch.__version__,'| Torchaudio',torchaudio.__version__,'| CUDA',torch.cuda.is_available())"
 if errorlevel 1 exit /b 1
 exit /b 0
 
-:restore_kokoro_ort_cpu
-rem Offline fallback: reuse the Python 3.11 CPU ONNX Runtime and NumPy already
-rem installed in the CosyVoice3 venv. Keep this environment isolated from them.
-set "KOKORO_SITE=%~dp0.venv_kokoro\Lib\site-packages"
-set "ORT_SOURCE=%~dp0.venv_cosyvoice3\Lib\site-packages"
-if not exist "!ORT_SOURCE!\onnxruntime\__init__.py" (
-    echo WARNING: No cached Python 3.11 ONNX Runtime; Kokoro-RU remains unavailable.
-    exit /b 0
-)
-for %%D in (onnxruntime onnxruntime-1.30.0.dist-info onnxruntime-1.18.0.dist-info onnxruntime_gpu-1.20.1.dist-info onnxruntime_gpu-1.20.2.dist-info numpy numpy.libs numpy-2.4.6.dist-info numpy-1.26.4.dist-info) do if exist "!KOKORO_SITE!\%%D" rmdir /S /Q "!KOKORO_SITE!\%%D"
 :qwen_only
 rem Optional native Qwen3-TTS stack; never change Silero/ESpeech packages.
 if not exist "%~dp0.venv_qwen\Scripts\python.exe" py -3.11 -m venv "%~dp0.venv_qwen"

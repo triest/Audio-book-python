@@ -34,6 +34,19 @@ def main():
     _exit_with_parent()
     import torch
     import whisper
+    vad_model = None
+    vad_get_speech_timestamps = None
+    try:
+        from importlib.metadata import version as package_version
+        from silero_vad import load_silero_vad, get_speech_timestamps
+        vad_model = load_silero_vad()
+        vad_get_speech_timestamps = get_speech_timestamps
+        vad_device = "cuda" if torch.cuda.is_available() else "cpu"
+        vad_model.to(vad_device)
+        sys.stderr.write(f"asr_worker: Silero VAD {package_version('silero-vad')} готов ({vad_device})\n")
+    except Exception as e:  # noqa: BLE001
+        vad_device = "cpu"
+        sys.stderr.write(f"asr_worker: Silero VAD недоступен, ASR продолжит без него ({e})\n")
     model_name = os.environ.get("AUDIOBOOK_ASR_MODEL", "medium")
     cache = os.path.join(os.path.expanduser("~"), ".cache", "whisper", model_name + ".pt")
     if model_name != "small" and not os.path.exists(cache):
@@ -52,11 +65,23 @@ def main():
             continue
         try:
             wav = json.loads(line)["wav"]
-            r = model.transcribe(load_16k(wav), language="ru", word_timestamps=True, temperature=0.0,
+            audio = load_16k(wav)
+            r = model.transcribe(audio, language="ru", word_timestamps=True, temperature=0.0,
                                  condition_on_previous_text=False, fp16=(dev == "cuda"), verbose=False)
             words = [{"w": w["word"].strip(), "s": round(w["start"], 2), "e": round(w["end"], 2)}
                      for sg in r["segments"] for w in sg.get("words", [])]
-            out = {"words": words}
+            vad = []
+            if vad_model is not None:
+                try:
+                    ts = vad_get_speech_timestamps(
+                        torch.from_numpy(audio).to(vad_device), vad_model,
+                        sampling_rate=16000, return_seconds=True,
+                        min_speech_duration_ms=80, speech_pad_ms=0,
+                    )
+                    vad = [[round(x["start"], 3), round(x["end"], 3)] for x in ts]
+                except Exception as e:  # noqa: BLE001
+                    sys.stderr.write(f"asr_worker: VAD-анализ пропущен ({e})\n")
+            out = {"words": words, "vad": vad}
         except Exception as e:  # noqa: BLE001
             out = {"error": f"{type(e).__name__}: {e}"}
         real_out.write("@@" + json.dumps(out, ensure_ascii=True) + "\n")

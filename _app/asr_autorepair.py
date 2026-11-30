@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import threading
 import wave
+from collections import deque
 from pathlib import Path
 
 import app_paths
@@ -139,19 +140,34 @@ def _asr_without_numbers(words: list) -> list:
     return out
 
 
-def chunk_defects(src: list, words: list, lead_ok: bool = False, kinds: "list | None" = None) -> list:
+def chunk_defects(src: list, words: list, lead_ok: bool = False, kinds: "list | None" = None,
+                  vad_intervals: "list | None" = None) -> list:
     """Numerals are excluded from the comparison (see _asr_without_numbers); src_index always refers to the full `src`."""
     keep = [i for i, w in enumerate(src) if not _NUMERAL_RE.match(w)]
     if len(keep) == len(src):
-        return _chunk_defects(src, _asr_without_numbers(words), lead_ok, kinds)
+        return _chunk_defects(src, _asr_without_numbers(words), lead_ok, kinds, vad_intervals=vad_intervals)
     kinds_f = [kinds[i] for i in keep] if kinds is not None and len(kinds) == len(src) else None
-    out = _chunk_defects([src[i] for i in keep], _asr_without_numbers(words), lead_ok, kinds_f, keep)
+    out = _chunk_defects([src[i] for i in keep], _asr_without_numbers(words), lead_ok, kinds_f, keep,
+                         vad_intervals=vad_intervals)
     for d in out:
         d["src_index"] = keep[min(d["src_index"], len(keep) - 1)] if keep else d["src_index"]
     return out
 
 
-def _chunk_defects(src: list, words: list, lead_ok: bool = False, kinds: "list | None" = None, keep: "list | None" = None) -> list:
+def asr_matches_source(src: list, words: list) -> bool:
+    """True only when ASR hears the same non-numeric word sequence as the source.
+
+    Automatic repair may change pauses or retry the same text, but an ASR guess
+    must never authorize a candidate that appears to add, drop, or replace words.
+    Numerals retain the existing policy: they are checked by listening, not ASR.
+    """
+    expected = [w for w in src if not _NUMERAL_RE.match(w)]
+    actual = [norm(x["w"]) for x in _asr_without_numbers(words) if norm(x["w"])]
+    return actual == expected
+
+
+def _chunk_defects(src: list, words: list, lead_ok: bool = False, kinds: "list | None" = None, keep: "list | None" = None,
+                   vad_intervals: "list | None" = None) -> list:
     """src — normalised source words, words — ASR items {"w","s","e"}. -> [{"kind","src_index","text"}]
     lead_ok — first chunk of a chapter: its first words (the title) are followed by a long pause that Whisper
     glues to the word ("ладно (3.3s)"), so a stretch there is not a defect.
@@ -198,8 +214,15 @@ def _chunk_defects(src: list, words: list, lead_ok: bool = False, kinds: "list |
                 if lead_ok and a["e"] < TITLE_ZONE_S:      # the title lines of a chapter are followed by long pauses by design
                     continue
                 if gap > GAP_LIMIT_S[kind]:
-                    out.append({"kind": "gap", "src_index": to_src[j + 1], "text": f"{kept[j][0]} ({gap:.1f}s) {kept[j + 1][0]}",
-                                "t0": a["e"], "t1": b["s"], "typical": GAP_TYPICAL_S[kind]})
+                    defect = {"kind": "gap", "src_index": to_src[j + 1], "text": f"{kept[j][0]} ({gap:.1f}s) {kept[j + 1][0]}",
+                              "t0": a["e"], "t1": b["s"], "typical": GAP_TYPICAL_S[kind]}
+                    if vad_intervals:
+                        # VAD v6.3 helps distinguish an unexplained voiced artifact
+                        # inside the gap from an actually silent pause.
+                        defect["vad_spans"] = [[max(a["e"], s), min(b["s"], e)]
+                                               for s, e in vad_intervals
+                                               if min(b["s"], e) - max(a["e"], s) >= 0.08]
+                    out.append(defect)
     for d in out:
         d.setdefault("t", d.get("t0", 0.0))      # where in the audio (seconds) the GUI should take the listener
     return out
@@ -437,6 +460,7 @@ class AsrWorker:
         self._q: "queue.Queue[str]" = queue.Queue()
         self._python = python or str(asr_python())
         self.ok = False
+        self._stderr_tail = deque(maxlen=40)
 
     def start(self, timeout: float = 300.0) -> bool:
         worker = asr_worker_script()
@@ -449,21 +473,35 @@ class AsrWorker:
             if self.model:
                 env["AUDIOBOOK_ASR_MODEL"] = self.model
             self.proc = subprocess.Popen([self._python, str(worker)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
+                                         stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as e:
             self.log(f"asr_repair: не удалось запустить ASR ({e}) — автопочинка отключена.")
             return False
         threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
         try:
             line = self._q.get(timeout=timeout)
         except queue.Empty:
             line = ""
         self.ok = line == "@@ready"
         if not self.ok:
-            self.log("asr_repair: ASR-процесс не запустился — автопочинка отключена.")
+            code = self.proc.poll() if self.proc else None
+            detail = "\n".join(self._stderr_tail).strip()
+            status = f"код завершения {code}" if code is not None else f"таймаут {timeout:g} с"
+            suffix = f"\n{detail}" if detail else "\nstderr пуст; проверьте таймаут загрузки модели или зависание импорта."
+            self.log(f"asr_repair: ASR не сообщил о готовности ({status}); автопочинка отключена.{suffix}")
             self.close()
         return self.ok
+
+    def _read_stderr(self):
+        try:
+            for line in self.proc.stderr:
+                line = line.rstrip()
+                if line:
+                    self._stderr_tail.append(line)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _read(self):
         try:
@@ -475,7 +513,7 @@ class AsrWorker:
         finally:
             self._q.put("@@eof")
 
-    def transcribe(self, wav_path: str, timeout: float = 180.0) -> list:
+    def transcribe(self, wav_path: str, timeout: float = 180.0, include_vad: bool = False) -> list:
         self.proc.stdin.write(json.dumps({"wav": wav_path}) + "\n")
         self.proc.stdin.flush()
         line = self._q.get(timeout=timeout)
@@ -485,7 +523,7 @@ class AsrWorker:
         data = json.loads(line[2:])
         if "error" in data:
             raise RuntimeError(data["error"])
-        return data["words"]
+        return (data["words"], data.get("vad", [])) if include_vad else data["words"]
 
     def close(self):
         self.ok = False
@@ -540,7 +578,9 @@ class AsrRepair:
             # their optional ASR repair.
             for _ in range(max(workers, 1)):
                 worker = AsrWorker(log=log)
-                if not worker.start():
+                # Whisper's first CUDA import/model load can exceed five
+                # minutes on Windows; do not abandon repair during warm-up.
+                if not worker.start(timeout=900.0):
                     continue
                 with self._lock:
                     if self._closed:
@@ -573,7 +613,7 @@ class AsrRepair:
         with self._lock:
             self.stats[key] += n
 
-    def _defects(self, src, kinds, wav_bytes, lead_ok: bool = False) -> list:
+    def _defects(self, src, kinds, wav_bytes, lead_ok: bool = False, words_out=None) -> list:
         fd, tmp = tempfile.mkstemp(suffix=".wav")
         worker = self._free.get()
         try:
@@ -584,7 +624,7 @@ class AsrRepair:
             # rewriting the file instead of silently skipping the check.
             for attempt in range(2):
                 try:
-                    words = worker.transcribe(tmp)
+                    words, vad_intervals = worker.transcribe(tmp, include_vad=True)
                     break
                 except Exception as e:  # noqa: BLE001
                     if attempt == 0 and "FileNotFoundError" in str(e):
@@ -592,7 +632,9 @@ class AsrRepair:
                             fh.write(wav_bytes)
                         continue
                     raise
-            return chunk_defects(src, words, lead_ok=lead_ok, kinds=kinds)
+            if words_out is not None:
+                words_out.extend(words)
+            return chunk_defects(src, words, lead_ok=lead_ok, kinds=kinds, vad_intervals=vad_intervals)
         finally:
             try:
                 os.remove(tmp)
@@ -631,35 +673,52 @@ class AsrRepair:
                     return fn(ssml)
                 try:
                     cand = resynth(capture)
-                    d = self._defects(src, kinds, cand, first_chunk)
+                    candidate_words = []
+                    d = self._defects(src, kinds, cand, first_chunk, words_out=candidate_words)
                 except Exception as e:  # noqa: BLE001
                     self.log(f"asr_repair {tag}: попытка «{name}» не удалась ({e})")
                     continue
-                tried.append({"tweak": name, "defects": len(d)})
+                faithful = asr_matches_source(src, candidate_words)
+                tried.append({"tweak": name, "defects": len(d), "source_words_match": faithful})
+                if not faithful:
+                    self.log(f"asr_repair {tag}: вариант «{name}» отклонён — распознавание не подтвердило исходную последовательность слов.")
+                    continue
                 if len(d) < len(best_defects):
                     best, best_defects = cand, d
                 if not best_defects:
                     break
-            cut_from = [d for d in best_defects if d["kind"] in ("hum", "gap") and "t0" in d]
+            has_number_words = any(_NUMERAL_RE.match(w) for w in src)
+            cut_from = ([] if has_number_words else
+                        [d for d in best_defects if d["kind"] in ("hum", "gap") and "t0" in d])
+            if has_number_words and any(d["kind"] in ("hum", "gap") and "t0" in d for d in best_defects):
+                self.log(f"asr_repair {tag}: не вырезаю звук из фрагмента с числительными — Whisper не проверяет их целиком.")
             if cut_from:
                 # last resort: cut the hum out of the best candidate (a transcribed hum: its own words; an untranscribed one:
                 # the loud runs inside the unexplained pause), kept only if ASR confirms it is better
                 try:
                     spans = []
                     for d in cut_from:
-                        spans += [(d["t0"], d["t1"])] if d["kind"] == "hum" else voiced_spans(best, d["t0"], d["t1"])
+                        if d["kind"] == "hum":
+                            spans.append((d["t0"], d["t1"]))
+                        elif d.get("vad_spans"):
+                            spans += [tuple(x) for x in d["vad_spans"]]
+                        else:
+                            spans += voiced_spans(best, d["t0"], d["t1"])
                     if not spans:
                         raise ValueError("нет звонких участков для вырезания")
                     cut = cut_spans(best, spans)
-                    dc = self._defects(src, kinds, cut, first_chunk)
-                    tried.append({"tweak": "cut the hum out of the audio", "defects": len(dc)})
-                    if len(dc) < len(best_defects):
+                    cut_words = []
+                    dc = self._defects(src, kinds, cut, first_chunk, words_out=cut_words)
+                    faithful = asr_matches_source(src, cut_words)
+                    tried.append({"tweak": "cut the hum out of the audio", "defects": len(dc), "source_words_match": faithful})
+                    if faithful and len(dc) < len(best_defects):
                         best, best_defects = cut, dc
                 except Exception as e:  # noqa: BLE001
                     self.log(f"asr_repair {tag}: вырезание гула не удалось ({e})")
             self._bump("fixed" if len(best_defects) < len(base) else "kept_defect")
             winner = next((item["tweak"] for item in tried
                            if item["defects"] == len(best_defects)
+                           and item.get("source_words_match", False)
                            and len(best_defects) < len(base)), None)
             what = "; ".join(d["kind"] + ": " + d["text"] for d in base[:3])
             self.log(f"asr_repair {tag}: дефектов {len(base)} -> {len(best_defects)} ({what})")

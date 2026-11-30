@@ -3266,6 +3266,237 @@ def run_qwen_tts_local(chapters, outdir: Path, start: int, play: bool, server_ur
             print("  Проигрывание...")
             (play_fn or play_file)(out_path)
 
+
+def run_libra_tts(chapters, outdir: Path, start: int, play: bool, server_url: str,
+                  voice: str = LIBRA_TTS_DEFAULT_VOICE, style: str = "", pace: str = "",
+                  seed: int = 0, on_progress=None, chapter_indices=None, char_ranges=None,
+                  dialogue_voices=None, attribution=None, should_stop=None, play_fn=None,
+                  book_stress_overrides_path=None):
+    """Synthesize chapters through the isolated local Libra-TTS service."""
+    import io as _io
+    import time as _time
+    import wave
+    import requests
+
+    outdir.mkdir(parents=True, exist_ok=True)
+    selection = _select_chapters(chapters, start=start, chapter_indices=chapter_indices,
+                                 char_ranges=char_ranges)
+    total = len(selection) or 1
+    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
+    url = server_url.rstrip("/") + "/synthesize"
+    log_path = outdir / "libra_tts_client.log"
+
+    def log(message: str):
+        line = f"{_time.strftime('%Y-%m-%d %H:%M:%S')} {message}"
+        print(f"  {message}")
+        try:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+    for pos, (idx, title, text) in enumerate(selection, 1):
+        if should_stop and should_stop():
+            print("Остановлено пользователем (после предыдущей главы).")
+            break
+        fingerprint = _params_fingerprint(
+            text, mode="libra_tts", voice=voice, style=style, pace=pace, seed=seed,
+            stress_dict=stress_dict_digest(stress_dict, text),
+            dialogue_voices=",".join(dialogue_voices) if dialogue_voices else "",
+            attribution=(attribution.get("provider", ""), attribution.get("model", "")) if attribution else "",
+        )
+        out_path = outdir / f"{idx:03d}_{sanitize_filename(title)}.wav"
+        if _is_already_done(out_path, fingerprint):
+            print(f"[{idx}/{len(chapters)}] Пропускаю (уже озвучено): {title} -> {out_path.name}")
+            if play:
+                (play_fn or play_file)(out_path)
+            if on_progress:
+                on_progress(pos, total, 1, 1)
+            continue
+
+        groups = resolve_voice_groups(text, voice, dialogue_voices, outdir,
+                                      attribution=attribution, log_fn=log)
+        groups = [(group_voice, _book_stress_for_text_engine(group_text, stress_dict))
+                  for group_voice, group_text in groups]
+        chunks = _chunk_voice_groups(groups, 1800)
+        if not chunks:
+            continue
+        if on_progress:
+            on_progress(pos, total, 0, len(chunks))
+        wav_parts = []
+        for chunk_no, (chunk, chunk_voice) in enumerate(chunks, 1):
+            if should_stop and should_stop():
+                return
+            try:
+                response = requests.post(url, json={
+                    "text": chunk, "voice": chunk_voice, "style": style,
+                    "pace": pace, "seed": seed + chunk_no - 1,
+                }, timeout=1800)
+                response.raise_for_status()
+            except Exception as exc:
+                detail = getattr(getattr(exc, "response", None), "text", "")
+                raise RuntimeError(f"Libra-TTS: ошибка фрагмента {chunk_no}/{len(chunks)}: {exc} {detail[:400]}") from exc
+            if not response.content.startswith(b"RIFF") or len(response.content) <= 44:
+                raise RuntimeError(f"Libra-TTS вернул пустой или неверный WAV для фрагмента {chunk_no}.")
+            wav_parts.append(response.content)
+            if on_progress:
+                on_progress(pos, total, chunk_no, len(chunks))
+
+        with wave.open(str(out_path), "wb") as combined:
+            params = None
+            for data in wav_parts:
+                with wave.open(_io.BytesIO(data), "rb") as part:
+                    current = (part.getnchannels(), part.getsampwidth(), part.getframerate())
+                    if params is None:
+                        params = current
+                        combined.setnchannels(params[0])
+                        combined.setsampwidth(params[1])
+                        combined.setframerate(params[2])
+                    if current != params:
+                        raise RuntimeError("Libra-TTS изменил формат WAV между фрагментами.")
+                    combined.writeframes(part.readframes(part.getnframes()))
+        _save_fingerprint(out_path, fingerprint)
+        if play:
+            (play_fn or play_file)(out_path)
+
+    print(f"\nГотово. Файлы сохранены в: {outdir.resolve()}")
+
+
+def run_supertonic3(chapters, outdir: Path, start: int, play: bool, server_url: str,
+                    voice: str = SUPERTONIC3_DEFAULT_VOICE, speed: float = 1.05,
+                    steps: int = 8, on_progress=None, chapter_indices=None,
+                    char_ranges=None, dialogue_voices=None, attribution=None,
+                    should_stop=None, play_fn=None, stress_engine: str = "none",
+                    strip_monosyllables: bool = True, stress_review: bool = False,
+                    book_stress_overrides_path=None):
+    """Synthesize long-form text through the local Supertonic-3 REST worker."""
+    import io as _io
+    import time as _time
+    import wave
+    import requests
+
+    outdir.mkdir(parents=True, exist_ok=True)
+    selection = _select_chapters(chapters, start=start, chapter_indices=chapter_indices,
+                                 char_ranges=char_ranges)
+    total = len(selection) or 1
+    url = server_url.rstrip("/") + "/synthesize"
+    log_path = outdir / "supertonic3_client.log"
+    stress_engine = normalize_stress_engine(stress_engine)
+    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
+    stress_accentor = _load_silero_stress() if stress_engine == "silero" else None
+    if stress_accentor is not None:
+        set_keep_hyphens(True)
+        if book_stress_overrides_path:
+            learned = auto_collect_name_stress(
+                "\n".join(ch[1] for ch in chapters), stress_accentor,
+                book_auto_stress_cache_path(book_stress_overrides_path),
+            )
+            for word, marked_word in learned.items():
+                stress_dict.setdefault(word, marked_word)
+    # Supertonic-3 benefits from explicit Unicode acute accents. Its shared
+    # community correction list is only a fallback: manual and per-book
+    # entries, plus confident auto-stress entries above, keep precedence.
+    from supertonic3_stress import STRESS_DICTIONARY as _supertonic3_stress_dict
+    for word, marked_word in _supertonic3_stress_dict.items():
+        # Project dictionary validators expect '+' before the stressed vowel.
+        # Convert the source list's combining acute to that form here; the
+        # Supertonic REST worker converts '+' back to combining acute.
+        plus_marked_word = re.sub(
+            r"([АЕИОУЫЭЮЯаеёиоуыэюя])\u0301", r"+\1", marked_word
+        )
+        stress_dict.setdefault(word, plus_marked_word)
+    reset_stress_review(label=Path(outdir).name)
+    set_stress_review(stress_review)
+    set_strip_monosyllables(strip_monosyllables)
+
+    def log(message: str):
+        line = f"{_time.strftime('%Y-%m-%d %H:%M:%S')} {message}"
+        print(f"  {message}")
+        try:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+    for pos, (idx, title, text) in enumerate(selection, 1):
+        if should_stop and should_stop():
+            print("Остановлено пользователем (после предыдущей главы).")
+            break
+        reset_stress_context()
+        fingerprint = _params_fingerprint(
+            text, mode="supertonic3", voice=voice, speed=speed, steps=steps,
+            stress_engine=stress_engine,
+            stress_dict=stress_dict_digest(stress_dict, text),
+            strip_monosyllables=bool(strip_monosyllables),
+            dialogue_voices=",".join(dialogue_voices) if dialogue_voices else "",
+            attribution=(attribution.get("provider", ""), attribution.get("model", "")) if attribution else "",
+        )
+        out_path = outdir / f"{idx:03d}_{sanitize_filename(title)}.wav"
+        if _is_already_done(out_path, fingerprint):
+            print(f"[{idx}/{len(chapters)}] Пропускаю (уже озвучено): {title} -> {out_path.name}")
+            if play:
+                (play_fn or play_file)(out_path)
+            if on_progress:
+                on_progress(pos, total, 1, 1)
+            continue
+
+        groups = resolve_voice_groups(text, voice, dialogue_voices, outdir,
+                                      attribution=attribution, log_fn=log)
+        if stress_review:
+            run_stress_review_for_chapter(text, stress_dict, title, log)
+        prepared_groups = []
+        for group_voice, group_text in groups:
+            group_text = numbers_to_words_ru(group_text)
+            protected, placeholders = apply_stress_dictionary_protected(group_text, stress_dict)
+            group_text = restore_stress_placeholders(
+                apply_stress_layers(protected, stress_engine, stress_accentor), placeholders
+            )
+            if strip_monosyllables:
+                group_text = strip_monosyllable_stress(group_text)
+            prepared_groups.append((group_voice, group_text))
+        groups = prepared_groups
+        chunks = _chunk_voice_groups(groups, 1500)
+        if not chunks:
+            continue
+        if on_progress:
+            on_progress(pos, total, 0, len(chunks))
+        wav_parts = []
+        for chunk_no, (chunk, chunk_voice) in enumerate(chunks, 1):
+            if should_stop and should_stop():
+                return
+            try:
+                response = requests.post(url, json={
+                    "text": chunk, "voice": chunk_voice, "speed": speed, "steps": steps,
+                }, timeout=1800)
+                response.raise_for_status()
+            except Exception as exc:
+                detail = getattr(getattr(exc, "response", None), "text", "")
+                raise RuntimeError(
+                    f"Supertonic 3: ошибка фрагмента {chunk_no}/{len(chunks)}: {exc} {detail[:400]}"
+                ) from exc
+            if not response.content.startswith(b"RIFF") or len(response.content) <= 44:
+                raise RuntimeError(f"Supertonic 3 вернул пустой или неверный WAV для фрагмента {chunk_no}.")
+            wav_parts.append(response.content)
+            if on_progress:
+                on_progress(pos, total, chunk_no, len(chunks))
+
+        with wave.open(str(out_path), "wb") as combined:
+            params = None
+            for data in wav_parts:
+                with wave.open(_io.BytesIO(data), "rb") as part:
+                    current = (part.getnchannels(), part.getsampwidth(), part.getframerate())
+                    if params is None:
+                        params = current
+                        combined.setnchannels(params[0])
+                        combined.setsampwidth(params[1])
+                        combined.setframerate(params[2])
+                    if current != params:
+                        raise RuntimeError("Supertonic 3 изменил формат WAV между фрагментами.")
+                    combined.writeframes(part.readframes(part.getnframes()))
+        _save_fingerprint(out_path, fingerprint)
+        if play:
+            (play_fn or play_file)(out_path)
+
     print(f"\nГотово. Файлы сохранены в: {outdir.resolve()}")
 
 
@@ -3286,6 +3517,7 @@ def run_online(chapters, outdir: Path, play: bool, start: int, voice_lang: str, 
     selection = _select_chapters(chapters, start=start, chapter_indices=chapter_indices,
                                   char_ranges=char_ranges)
     total = len(selection) or 1
+    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
     for pos, (idx, title, text) in enumerate(selection, 1):
         if should_stop and should_stop():
             print("Остановлено пользователем (после предыдущей главы).")
@@ -3521,7 +3753,6 @@ def _load_not_ambiguous_stress_words(path: "Path | str | None" = None) -> set:
     try:
         return {line.strip().lower() for line in p.read_text(encoding="utf-8").splitlines()
                 if line.strip()}
-    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
     except Exception:
         return set()
 
@@ -4066,9 +4297,28 @@ def apply_stress_dictionary(text: str, stress_dict: dict) -> str:
             # engines/_sane_yo do not roll it back to "е".
             marked = _mark_yo_stress(text, m.start(), word)
             return marked if marked is not None else word
+        replacement = _validated_stress_replacement(word, replacement)
+        if replacement is None:
+            return word
         return _prepare_stress_replacement(word, replacement)
 
     return _STRESS_WORD_RE.sub(repl, text)
+
+
+def _book_stress_for_text_engine(text: str, stress_dict: dict, syntax: str = "acute") -> str:
+    """Apply manual/book pronunciation entries and encode them for a TTS API.
+
+    Yandex and GenVoice use the documented project syntax (+ before vowel).
+    Neural engines without a documented token receive a Unicode combining
+    acute after the vowel; this is ordinary text and avoids leaking '+'.
+    """
+    protected, placeholders = apply_stress_dictionary_protected(text, stress_dict)
+    marked = restore_stress_placeholders(protected, placeholders)
+    if syntax == "plus":
+        return marked
+    # Ё is inherently stressed; don't add a redundant combining mark.
+    marked = re.sub(r"\+([Ёё])", r"\1", marked)
+    return re.sub(r"\+([АЕИОУЫЭЮЯаеёиоуыэюя])", lambda m: m.group(1) + "\u0301", marked)
 
 
 # Маркер-обёртка для apply_stress_dictionary_protected/restore_stress_placeholders
@@ -4088,6 +4338,35 @@ _phrase_warned: set = set()
 
 def _stress_plain(w: str) -> str:
     return w.replace("+", "").replace("ё", "е").replace("Ё", "Е").lower()
+
+
+def _spoken_word_sequence(text: str) -> list[str]:
+    """Tokenize words while ignoring stress marks and punctuation."""
+    plain = str(text).replace("+", "")
+    return [w.lower().replace("ё", "е") for w in re.findall(r"[A-Za-zА-Яа-яЁё]+|\d+", plain)]
+
+
+def _ssml_spoken_word_sequence(value) -> list[str]:
+    """Extract lexical tokens from SSML (or split SSML parts) without tags."""
+    if isinstance(value, (list, tuple)):
+        return [w for part in value for w in _ssml_spoken_word_sequence(part)]
+    return _spoken_word_sequence(re.sub(r"<[^>]*>", " ", str(value)))
+
+
+_invalid_stress_replacements: set = set()
+
+
+def _validated_stress_replacement(word: str, replacement):
+    """Reject a pronunciation-dictionary entry that changes the source word."""
+    replacement = str(replacement)
+    if _stress_plain(replacement) == _stress_plain(word):
+        return replacement
+    key = (word.lower(), replacement)
+    if key not in _invalid_stress_replacements:
+        _invalid_stress_replacements.add(key)
+        print(f"Stress dictionary: ignored unsafe replacement {word!r} -> {replacement!r}; "
+              "pronunciation entries may add stress marks but must keep the same word.")
+    return None
 
 
 def _phrase_word_pattern(word: str) -> str:
@@ -4172,6 +4451,9 @@ def apply_stress_dictionary_protected(text: str, stress_dict: dict,
         if replacement is None:
             # restored/original "ё" -> "+ё", protected from silero-stress/_sane_yo
             replacement = _mark_yo_stress(text, m.start(), word)
+        if replacement is None:
+            return word
+        replacement = _validated_stress_replacement(word, replacement)
         if replacement is None:
             return word
         replacement = _prepare_stress_replacement(word, replacement)
@@ -4297,30 +4579,11 @@ _LATIN_LETTERS = dict(zip("abcdefghijklmnopqrstuvwxyz",
                           ["а", "б", "к", "д", "е", "ф", "г", "х", "и", "дж", "к", "л", "м", "н", "о", "п", "к", "р",
                            "с", "т", "а", "в", "в", "кс", "и", "з"]))
 
-        replacement = _validated_stress_replacement(word, replacement)
-        if replacement is None:
-            return word
 
 def latin_to_cyrillic_ru(text: str) -> str:
     """Safety net: Silero's alphabet is Cyrillic - ONE Latin letter in an SSML request makes the whole request fail
     ('NoneType' object has no attribute 'keys') and the chunk falls back to a flat plain-text synthesis. Whatever Latin
     is left after the pronunciation substitutions is transliterated roughly, so the chunk keeps pauses and prosody."""
-def _book_stress_for_text_engine(text: str, stress_dict: dict, syntax: str = "acute") -> str:
-    """Apply manual/book pronunciation entries and encode them for a TTS API.
-
-    Yandex and GenVoice use the documented project syntax (+ before vowel).
-    Neural engines without a documented token receive a Unicode combining
-    acute after the vowel; this is ordinary text and avoids leaking '+'.
-    """
-    protected, placeholders = apply_stress_dictionary_protected(text, stress_dict)
-    marked = restore_stress_placeholders(protected, placeholders)
-    if syntax == "plus":
-        return marked
-    # Ё is inherently stressed; don't add a redundant combining mark.
-    marked = re.sub(r"\+([Ёё])", r"\1", marked)
-    return re.sub(r"\+([АЕИОУЫЭЮЯаеёиоуыэюя])", lambda m: m.group(1) + "\u0301", marked)
-
-
     if not text or not re.search(r"[A-Za-z]", text):
         return text
 
@@ -4338,35 +4601,6 @@ def _book_stress_for_text_engine(text: str, stress_dict: dict, syntax: str = "ac
         res = "".join(out)
         return res[:1].upper() + res[1:] if w[:1].isupper() else res
     return re.sub(r"[A-Za-z]+", conv, text)
-
-
-def _spoken_word_sequence(text: str) -> list[str]:
-    """Tokenize words while ignoring stress marks and punctuation."""
-    plain = str(text).replace("+", "")
-    return [w.lower().replace("ё", "е") for w in re.findall(r"[A-Za-zА-Яа-яЁё]+|\d+", plain)]
-
-
-def _ssml_spoken_word_sequence(value) -> list[str]:
-    """Extract lexical tokens from SSML (or split SSML parts) without tags."""
-    if isinstance(value, (list, tuple)):
-        return [w for part in value for w in _ssml_spoken_word_sequence(part)]
-    return _spoken_word_sequence(re.sub(r"<[^>]*>", " ", str(value)))
-
-
-_invalid_stress_replacements: set = set()
-
-
-def _validated_stress_replacement(word: str, replacement):
-    """Reject a pronunciation-dictionary entry that changes the source word."""
-    replacement = str(replacement)
-    if _stress_plain(replacement) == _stress_plain(word):
-        return replacement
-    key = (word.lower(), replacement)
-    if key not in _invalid_stress_replacements:
-        _invalid_stress_replacements.add(key)
-        print(f"Stress dictionary: ignored unsafe replacement {word!r} -> {replacement!r}; "
-              "pronunciation entries may add stress marks but must keep the same word.")
-    return None
 
 
 def pronunciation_digest(subs: dict, text: str) -> str:
@@ -4451,9 +4685,6 @@ DEFAULT_OFFLINE_STRESS_CORPUS_PATH = _app_paths.resolve_asset("stress_corpus_ru.
 _offline_stress_corpus: "dict | None" = None
 _offline_stress_corpus_load_failed = False
 
-        if replacement is None:
-            return word
-        replacement = _validated_stress_replacement(word, replacement)
 
 def _load_offline_stress_corpus(path: "Path | str | None" = None) -> dict:
     """Лениво загружает и кэширует офлайн-корпус ударений (см. описание
@@ -5220,11 +5451,14 @@ _warned_legacy_engines: set = set()
 
 
 def normalize_stress_engine(name) -> str:
-    """The stress flow has two modes: "silero" (silero-stress + grammar gate, the default) and
-    "none". Old settings / CLI values ('ruaccent', 'silero_stress', 'hybrid', 'ollama',
-    'lmstudio') map to "silero"."""
-    n = (name or "silero").strip().lower()
-    if n in ("silero", "none"):
+    """Normalize the Silero stress strategy.
+
+    "native" delegates unlisted words to Silero's built-in put_accent while
+    honouring explicit dictionary entries. "silero" keeps the layered
+    dictionary + silero-stress path; "none" remains the legacy dictionary-only mode.
+    """
+    n = (name or "native").strip().lower()
+    if n in ("native", "silero", "none"):
         return n
     if n not in ("ruaccent", "silero_stress") and n not in _warned_legacy_engines:
         _warned_legacy_engines.add(n)
@@ -5233,13 +5467,13 @@ def normalize_stress_engine(name) -> str:
 
 
 def stress_engine_needs_silero(stress_engine: str) -> bool:
-    return stress_engine != "none"
+    return stress_engine == "silero"
 
 
 def stress_layers_are_client_side(stress_engine: str, silero_accentor) -> bool:
     """True when the accent marks are produced in the client before the text is sent
     (REST path): the service then only synthesizes the marked text."""
-    return stress_engine != "none" and silero_accentor is not None
+    return stress_engine == "silero" and silero_accentor is not None
 
 
 # ---------------------------------------------------------------------------
@@ -5347,7 +5581,7 @@ def _text_guard(before: str, after: str, layer: str) -> str:
 def apply_stress_layers(text: str, stress_engine: str, silero_accentor) -> str:
     """silero-stress (with the previous chunk as left context) -> grammar gate -> sanitizer.
     Dictionary words are already hidden behind STRESSDICT placeholders."""
-    if stress_engine == "none":
+    if stress_engine in ("native", "none"):
         return text
     out = _text_guard(text, apply_silero_layer(text, silero_accentor), "silero") if silero_accentor is not None else text
     _stress_ctx_update(text)
@@ -5570,6 +5804,7 @@ def apply_fade(audio: "np.ndarray", sample_rate: int, fade_ms: float = 6.0) -> "
 _vad_model = None
 _vad_get_speech_timestamps = None
 _vad_load_failed = False
+_vad_device = "cpu"
 
 
 def _load_silero_vad():
@@ -5578,20 +5813,24 @@ def _load_silero_vad():
     печатает предупреждение и больше не пытается — остальная озвучка
     продолжается без VAD-обрезки, на одном fade по фиксированному времени
     (см. apply_fade)."""
-    global _vad_model, _vad_get_speech_timestamps, _vad_load_failed
+    global _vad_model, _vad_get_speech_timestamps, _vad_load_failed, _vad_device
     if _vad_model is not None or _vad_load_failed:
         return _vad_model, _vad_get_speech_timestamps
     try:
+        from importlib.metadata import version as package_version
         from silero_vad import load_silero_vad, get_speech_timestamps
         _vad_model = load_silero_vad()
+        import torch
+        _vad_device = "cuda" if torch.cuda.is_available() else "cpu"
+        _vad_model.to(_vad_device)
         _vad_get_speech_timestamps = get_speech_timestamps
-        print("silero-vad загружен — границы речи в кусках будут обрезаться точно, "
+        print(f"silero-vad {package_version('silero-vad')} загружен ({_vad_device}) — границы речи в кусках будут обрезаться точно, "
               "а не по фиксированному времени.")
     except Exception as e:
         _vad_load_failed = True
         print(f"silero-vad недоступен ({e}) — обрезка тишины по границам речи отключена, "
               "используется только fade по фиксированному времени. "
-              "Чтобы включить: pip install silero-vad")
+              "Чтобы включить, запустите install.bat")
         _vad_model = None
     return _vad_model, _vad_get_speech_timestamps
 
@@ -5624,7 +5863,7 @@ def trim_silence(audio: "np.ndarray", sample_rate: int, vad_model, get_speech_ti
             audio_16k = audio.astype(np.float32)
 
         timestamps = get_speech_timestamps(
-            torch.from_numpy(audio_16k), vad_model,
+            torch.from_numpy(audio_16k).to(_vad_device), vad_model,
             sampling_rate=target_sr, return_seconds=False,
         )
         if not timestamps:
@@ -5649,7 +5888,7 @@ def run_silero(chapters, outdir: Path, start: int, speaker: str, sample_rate: in
                put_accent: bool = True, put_yo: bool = True, on_progress=None,
                chapter_indices=None, char_ranges=None, dialogue_speakers=None, attribution=None,
                should_stop=None, play_fn=None,
-               stress_engine: str = "silero", stress_dict_path: "Path | str | None" = None,
+               stress_engine: str = "native", stress_dict_path: "Path | str | None" = None,
                emphasize: bool = True, use_vad_trim: bool = True,
                use_stress_online: bool = False,
                book_stress_overrides_path: "Path | str | None" = None,
@@ -5682,9 +5921,10 @@ def run_silero(chapters, outdir: Path, start: int, speaker: str, sample_rate: in
     прямой речи (абзацы, начинающиеся с тире) — см. _group_paragraphs_by_voice.
     Остальной текст (авторская речь) звучит голосом speaker, как обычно.
 
-    stress_engine — "silero" (по умолчанию): словарь -> silero-stress ->
-    грамматический шлюз slovnet -> санитайзер; "none" — не расставлять ударения
-    самим (остаётся только put_accent Silero). stress_dict_path — свой словарь
+    stress_engine — "native" (по умолчанию): ударения ставит сама Silero,
+    без словарей и клиентских отметок; "silero": словарь -> silero-stress ->
+    грамматический шлюз slovnet -> санитайзер; "none" — только словарь и
+    встроенное угадывание Silero. stress_dict_path — свой словарь
     "слово": "сл+ово" (JSON) для имён/терминов книги; он применяется раньше
     silero-stress и имеет над ним приоритет (см. load_stress_dictionary).
 
@@ -5696,9 +5936,11 @@ def run_silero(chapters, outdir: Path, start: int, speaker: str, sample_rate: in
     import numpy as np
     import wave
 
+    stress_engine = normalize_stress_engine(stress_engine)
+    # Native Silero still honours manual and confident per-book dictionary entries
+    # (names/terms); it only skips the external client-side stress pipeline.
     stress_dict = load_stress_dictionary(stress_dict_path, book_stress_overrides_path)
     pronunciation_subs = load_pronunciation_substitutions()
-    stress_engine = normalize_stress_engine(stress_engine)
     # Keep the configured layered stress path: dictionary, silero-stress,
     # then the model's own accent guessing for words the client leaves unmarked.
     reset_stress_review(label=Path(outdir).name)
@@ -5713,7 +5955,7 @@ def run_silero(chapters, outdir: Path, start: int, speaker: str, sample_rate: in
     # The client chain owns the marks only when silero-stress really loaded; otherwise Silero's own
     # put_accent/put_yo stay available as the fallback.
     _chain_active = stress_layers_are_client_side(stress_engine, silero_stress_accentor)
-    set_keep_hyphens(_chain_active)
+    set_keep_hyphens(_chain_active or stress_engine == "native")
     if stress_dict:
         print(f"Ручной словарь ударений: {len(stress_dict)} слов(а) "
               "(forced_stress_words.json + manual overrides) — для них нейросеть не вызывается.")
@@ -5761,8 +6003,10 @@ def run_silero(chapters, outdir: Path, start: int, speaker: str, sample_rate: in
         # остаётся включённым как ещё один, третий по счёту, уровень
         # подстраховки — он расставляет ударения только там, где их ещё не
         # оказалось (в защищённые плейсхолдерами слова он тоже не попадает).
-        enrich_stress_dictionary_online(part_text, stress_dict, stress_dict_path,
-                                         enabled=use_stress_online)
+        enrich_stress_dictionary_online(
+            part_text, stress_dict, stress_dict_path,
+            enabled=use_stress_online and stress_engine != "native",
+        )
         # Слова вроде "звезды" (см. resolve_case_ambiguous_nouns) требуют
         # разного ударения в зависимости от падежа/числа — их нет в общем
         # stress_dict (исключены как омографы), поэтому решение по
@@ -5772,7 +6016,8 @@ def run_silero(chapters, outdir: Path, start: int, speaker: str, sample_rate: in
         part_text = apply_stress_layers(part_text, stress_engine, silero_stress_accentor)
         part_text = restore_stress_placeholders(part_text, _stress_placeholders)
         part_text = restore_pronunciation_substitutions(part_text, _pron_held)
-        part_text = _normalize_silero_intro_compounds(part_text)
+        if stress_engine != "native":
+            part_text = _normalize_silero_intro_compounds(part_text)
         # put_yo — тоже встроенный механизм САМОГО Silero (не silero-stress), и он
         # применяется к уже восстановленному тексту целиком, без разбора, что
         # именно пришло из словаря — в отличие от put_accent (который, судя
@@ -5804,7 +6049,6 @@ def run_silero(chapters, outdir: Path, start: int, speaker: str, sample_rate: in
             # разделитель сцен вроде "* * *" — нечего озвучивать, просто
             # короткая пауза вместо него, без обращения к TTS
             return np.zeros(int(sample_rate * 0.4), dtype=np.float32)
-_vad_device = "cpu"
         try:
             return synth_one(part_text, part_speaker)
         except Exception as e1:
@@ -6149,7 +6393,7 @@ def run_silero_rest(chapters, outdir: Path, start: int, speaker: str, sample_rat
                      stress_dict_path: "Path | str | None" = None,
                      use_vad_trim: bool = True, use_stress_online: bool = False,
                      book_stress_overrides_path: "Path | str | None" = None,
-                     stress_engine: str = "silero",
+                     stress_engine: str = "native",
                      put_accent: bool = True,
                      smart_emotion: bool = False, emotion_attribution=None,
                      strip_monosyllables: bool = True,
@@ -6205,6 +6449,9 @@ def run_silero_rest(chapters, outdir: Path, start: int, speaker: str, sample_rat
     import numpy as np
     import wave as wave_mod
 
+    stress_engine = normalize_stress_engine(stress_engine)
+    # Native Silero still honours manual and confident per-book dictionary entries
+    # (names/terms); it only skips the external client-side stress pipeline.
     stress_dict = load_stress_dictionary(stress_dict_path, book_stress_overrides_path)
     pron_subs = load_pronunciation_substitutions()
     if stress_dict:
@@ -6214,7 +6461,6 @@ def run_silero_rest(chapters, outdir: Path, start: int, speaker: str, sample_rat
 
     # Preserve the layered stress path for v5_6_ru too: explicit dictionary
     # and confident silero-stress marks go first; Silero guesses only the rest.
-    stress_engine = normalize_stress_engine(stress_engine)
     reset_stress_review(label=Path(outdir).name)
     set_strip_monosyllables(strip_monosyllables)
     if stress_review is not None:
@@ -6291,24 +6537,44 @@ def run_silero_rest(chapters, outdir: Path, start: int, speaker: str, sample_rat
     def _accented_text_for_rest(plain_text_chunk: str) -> str:
         """Prepares the text BEFORE it goes to silero_rest_service.py: the user's dictionary words,
         then silero-stress, the grammar gate and the sanitizer. The service keeps every "+"."""
+        # Silero REST is asked to receive the original wording. Do not let the
+        # client-side stress stack alter phrases such as "да, вполне".
+        if normalize_stress_engine(stress_engine) == "none" and not put_accent:
+            plain, _held = protect_pronunciation_substitutions(plain_text_chunk, pron_subs)
+            return restore_pronunciation_substitutions(plain, _held)
         # Digits -> words BEFORE the stress layers, so "десять" gets its own stress mark (the
         # service would otherwise convert them after the layers, unstressed, or not at all).
         plain_text_chunk, _pron_held = protect_pronunciation_substitutions(plain_text_chunk, pron_subs)
         plain_text_chunk = protect_designator_letters(plain_text_chunk, _pron_held)
         plain_text_chunk = numbers_to_words_ru(plain_text_chunk)
-        # Keep the introductory compounds as one spoken word in the REST path too.
-        plain_text_chunk = _normalize_silero_intro_compounds(plain_text_chunk)
+        # Native mode sends hyphenated words unchanged so Silero can interpret
+        # them in context; client-side compound rewrites belong only to marked modes.
+        if stress_engine != "native":
+            plain_text_chunk = _normalize_silero_intro_compounds(plain_text_chunk)
+        expected_words = _spoken_word_sequence(
+            restore_pronunciation_substitutions(plain_text_chunk, _pron_held)
+        )
         if _client_layers:
             protected, placeholders = apply_stress_dictionary_protected(plain_text_chunk, stress_dict)
-            protected = apply_stress_layers(protected, stress_engine, silero_stress_accentor)
+            layered = apply_stress_layers(protected, stress_engine, silero_stress_accentor)
+            marked = restore_stress_placeholders(layered, placeholders)
+            marked = restore_pronunciation_substitutions(marked, _pron_held)
+            if _spoken_word_sequence(marked) != expected_words:
+                log("Защита текста: слой ударений изменил состав слов; использую исходные слова "
+                    "с ручными ударениями без автоматической правки.")
+                marked = restore_pronunciation_substitutions(
+                    restore_stress_placeholders(protected, placeholders), _pron_held)
             # The client-side stress path must perform the same final mono-syllable
             # cleanup as the server path. Without it, dictionary entries such as
             # "но"/"что" reached Silero as n+o/ch+t+o and were audibly stretched.
-            marked = restore_pronunciation_substitutions(
-                restore_stress_placeholders(protected, placeholders), _pron_held)
             return latin_to_cyrillic_ru(strip_monosyllable_stress(marked))
-        return latin_to_cyrillic_ru(restore_pronunciation_substitutions(
-            strip_monosyllable_stress(apply_stress_dictionary(plain_text_chunk, stress_dict)), _pron_held))
+        marked = apply_stress_dictionary(plain_text_chunk, stress_dict)
+        marked = restore_pronunciation_substitutions(marked, _pron_held)
+        if _spoken_word_sequence(marked) != expected_words:
+            log("Защита текста: словарь ударений изменил состав слов; использую исходные слова "
+                "без этой замены.")
+            marked = restore_pronunciation_substitutions(plain_text_chunk, _pron_held)
+        return latin_to_cyrillic_ru(strip_monosyllable_stress(marked))
 
     # Заполняется заново для каждой главы (см. основной цикл ниже) —
     # Абзацная просодия сопоставляется по тексту, фразовая — по порядку вхождений.
@@ -6331,8 +6597,10 @@ def run_silero_rest(chapters, outdir: Path, start: int, speaker: str, sample_rat
 
     def synth_via_ssml(plain_text_chunk: str, chunk_speaker: str, sentence_prosody=None,
                        ssml_tweak=None) -> bytes:
-        enrich_stress_dictionary_online(plain_text_chunk, stress_dict, stress_dict_path,
-                                         enabled=use_stress_online)
+        enrich_stress_dictionary_online(
+            plain_text_chunk, stress_dict, stress_dict_path,
+            enabled=use_stress_online and stress_engine != "native",
+        )
         # paragraph_prosody передаётся ПО ПОЗИЦИИ абзаца (не по тексту) —
         # расстановка ударений ("+") меняет текст абзаца, поэтому сопоставлять
         # эмоцию нужно по номеру абзаца в чанке, а не по совпадению строк.
@@ -6343,8 +6611,16 @@ def run_silero_rest(chapters, outdir: Path, start: int, speaker: str, sample_rat
         if _chapter_para_prosody:
             plain_paras = [p for p in plain_text_chunk.split("\n") if p.strip()]
             para_prosody_list = [_prosody_for_line(p, _chapter_para_prosody) for p in plain_paras]
+        # The Silero v5_6 voice can stumble on an initial affirmative followed
+        # by a comma in this short phrase, repeating/over-projecting "Да".
+        # Keep the book text intact; give synthesis a sentence boundary instead.
+        synthesis_text = _accented_text_for_rest(plain_text_chunk)
+        synthesis_text = re.sub(
+            r"(?i)(?<!\w)да,\s*(вполне\s+подходящее\s+имя\b)",
+            r"Да. \1", synthesis_text,
+        )
         ssml = text_to_ssml(
-            _accented_text_for_rest(plain_text_chunk),
+            synthesis_text,
             sentence_break_ms=sentence_break_ms,
             paragraph_break_ms=paragraph_break_ms,
             comma_break_ms=comma_break_ms,
@@ -6353,7 +6629,12 @@ def run_silero_rest(chapters, outdir: Path, start: int, speaker: str, sample_rat
             sentence_prosody=sentence_prosody,
         )
         if ssml_tweak is not None:
-            ssml = ssml_tweak(ssml)
+            original_ssml = ssml
+            candidate_ssml = ssml_tweak(ssml)
+            if _ssml_spoken_word_sequence(candidate_ssml) != _ssml_spoken_word_sequence(original_ssml):
+                log("Защита текста: вариант автопочинки изменил слова SSML; повторяю исходный текст без него.")
+            else:
+                ssml = candidate_ssml
 
         def request_ssml(one_ssml: str) -> bytes:
             with _silero_lock:
@@ -6377,8 +6658,10 @@ def run_silero_rest(chapters, outdir: Path, start: int, speaker: str, sample_rat
         return request_ssml(ssml)
 
     def synth_via_plain_text(plain_text_chunk: str, chunk_speaker: str) -> bytes:
-        enrich_stress_dictionary_online(plain_text_chunk, stress_dict, stress_dict_path,
-                                         enabled=use_stress_online)
+        enrich_stress_dictionary_online(
+            plain_text_chunk, stress_dict, stress_dict_path,
+            enabled=use_stress_online and stress_engine != "native",
+        )
         resp = _get_with_retry(plain_endpoint, {
             "text_to_speech": strip_letter_marks(_accented_text_for_rest(plain_text_chunk)),
             "speaker": chunk_speaker,
@@ -6483,12 +6766,15 @@ def run_silero_rest(chapters, outdir: Path, start: int, speaker: str, sample_rat
         _chapter_para_prosody = {}
         _chapter_sentence_prosody = None
         if smart_emotion and _llm_provider_allowed(((emotion_attribution if emotion_attribution is not None else attribution) or {}).get("provider")):
-            chapter_paras = [p for p in text.split("\n") if p.strip()]
-            chapter_sentences = [s.strip() for p in chapter_paras for s in _SENT_SPLIT_RE.split(p) if s.strip()]
+            chapter_paras = [p.strip() for p in text.split("\n") if p.strip()]
             _emo_creds = emotion_attribution if emotion_attribution is not None else attribution
             try:
-                emo_sentence_labels = classify_paragraph_emotions_llm(
-                    _emotion_context_windows(chapter_sentences), allowed_emotions=list(SILERO_EMOTION_PROSODY.keys()),
+                # Classify once per paragraph. Every sentence in the same
+                # paragraph receives the same prosody; smoothing therefore
+                # happens only at paragraph boundaries and cannot cause mid-
+                # paragraph emotion jumps.
+                emo_para_labels = classify_paragraph_emotions_llm(
+                    _emotion_context_windows(chapter_paras), allowed_emotions=list(SILERO_EMOTION_PROSODY.keys()),
                     api_key=(_emo_creds or {}).get("api_key", ""),
                     model=(_emo_creds or {}).get("model", DEFAULT_ATTRIBUTION_MODEL),
                     provider=(_emo_creds or {}).get("provider", DEFAULT_ATTRIBUTION_PROVIDER),
@@ -6496,10 +6782,19 @@ def run_silero_rest(chapters, outdir: Path, start: int, speaker: str, sample_rat
                     ollama_host=(_emo_creds or {}).get("ollama_host", ""),
                     log_fn=log,
                 )
-                # Keep one prosody item per sentence occurrence. Repeated
-                # identical sentences may have different context and emotion.
-                _chapter_sentence_prosody = smooth_emotion_prosody(emo_sentence_labels)
-                log(f"smart_emotion: эмоции определены для {len(chapter_sentences)} предложений и {len(chapter_paras)} абзац(ев) главы.")
+                if len(emo_para_labels) != len(chapter_paras):
+                    raise ValueError(
+                        f"LLM вернула {len(emo_para_labels)} эмоций на {len(chapter_paras)} абзацев"
+                    )
+                para_prosody = smooth_emotion_prosody(emo_para_labels)
+                _chapter_sentence_prosody = [
+                    prosody
+                    for para, prosody in zip(chapter_paras, para_prosody)
+                    for _sentence in [s for s in _SENT_SPLIT_RE.split(para) if s.strip()]
+                ]
+                for para_no, (para, emotion) in enumerate(zip(chapter_paras, emo_para_labels), 1):
+                    log(f"smart_emotion: абзац {para_no}/{len(chapter_paras)} — {emotion}: {para[:100].replace(chr(10), ' ')}")
+                log(f"smart_emotion: эмоции определены для {len(chapter_paras)} абзац(ев) главы.")
             except Exception as e:
                 log(f"smart_emotion не удался ({e}) — глава озвучивается без эмоциональной окраски.")
                 _chapter_para_prosody = {}
@@ -6740,6 +7035,8 @@ def run_cosyvoice(chapters, outdir: Path, start: int, voice: str, sample_rate: i
                 "text_to_speech": plain_text_chunk,
                 "voice": chunk_voice,
                 "sample_rate": sample_rate,
+                **({"reference_audio": str(Path(reference_audio).resolve()),
+                    "reference_text": reference_text} if shtorm_mode and reference_audio else {}),
             })
         except Exception as e:
             failure_stats["failed_fragments"] += 1
@@ -6841,6 +7138,10 @@ def run_cosyvoice(chapters, outdir: Path, start: int, voice: str, sample_rate: i
                 synth_text = restore_stress_placeholders(marked, placeholders)
                 if strip_monosyllables:
                     synth_text = strip_monosyllable_stress(synth_text)
+            elif not espeech_mode:
+                synth_text = _book_stress_for_text_engine(
+                    numbers_to_words_ru(synth_text), stress_dict,
+                )
             audio = synth_chunk(synth_text, seg_i, idx, title, seg_voice)
             audio_parts.append(audio)
             if pause_ms > 0:
@@ -6924,6 +7225,53 @@ def _piper_voice_dir() -> Path:
     return d
 
 
+_PIPER_IPA_VOWELS = set("aeiouɑɐɒæəɛɜɞɪɨɵœɘʉʊʌɔɤɯɜ")
+
+
+def _piper_dictionary_phonemes(text: str, stress_dict: dict, voice) -> str:
+    """Encode dictionary stress as raw eSpeak phonemes for Piper.
+
+    Piper's Russian eSpeak frontend has no orthographic accent syntax. It
+    does accept raw phoneme blocks, so transcribe only dictionary-hit words,
+    move eSpeak's primary-stress phoneme to the dictionary-selected vowel,
+    and leave surrounding sentence phonemization intact.
+    """
+    if not stress_dict:
+        return text
+    protected, placeholders = apply_stress_dictionary_protected(text, stress_dict)
+    marked = restore_stress_placeholders(protected, placeholders)
+    word_re = re.compile(r"[А-Яа-яЁё]+(?:\+[А-Яа-яЁё]+)*", re.I)
+
+    def replace(match):
+        token = match.group(0)
+        if "+" not in token:
+            return token
+        plus_at = token.index("+")
+        plain = token.replace("+", "")
+        stressed_char_at = plus_at
+        while stressed_char_at < len(token) and token[stressed_char_at] == "+":
+            stressed_char_at += 1
+        prior_vowels = sum(ch.lower() in "аеёиоуыэюя" for ch in token[:plus_at])
+        try:
+            phoneme_groups = voice.phonemize(plain)
+            phonemes = list(phoneme_groups[0]) if len(phoneme_groups) == 1 else []
+        except Exception:
+            phonemes = []
+        vowel_indices = [i for i, phoneme in enumerate(phonemes)
+                         if phoneme.lower() in _PIPER_IPA_VOWELS]
+        if not phonemes or prior_vowels >= len(vowel_indices):
+            # Fail closed: never pass '+' to eSpeak as if it were a stress token.
+            return plain
+        phonemes = [p for p in phonemes if p != "ˈ"]
+        # Removing the prior stress marker shifts all later positions.
+        vowel_indices = [i for i, phoneme in enumerate(phonemes)
+                         if phoneme.lower() in _PIPER_IPA_VOWELS]
+        phonemes.insert(vowel_indices[prior_vowels], "ˈ")
+        return "[[" + "".join(phonemes) + "]]"
+
+    return word_re.sub(replace, marked)
+
+
 def _load_piper_voice(name: str):
     """Скачивает (при первом обращении, в piper_voices/ рядом со скриптом —
     см. .gitignore) .onnx + .onnx.json нужного голоса Piper с HuggingFace
@@ -6974,6 +7322,7 @@ def run_piper(chapters, outdir: Path, start: int, voice: str, play: bool,
     import io
     import wave
     import numpy as np
+    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
 
     if voice not in PIPER_VOICES:
         print(f"Голос {voice!r} недоступен для Piper, использую {PIPER_DEFAULT_VOICE!r}")
@@ -6990,6 +7339,7 @@ def run_piper(chapters, outdir: Path, start: int, voice: str, play: bool,
     def synth_one(part_text: str, part_voice: str) -> "np.ndarray":
         piper_voice = _load_piper_voice(part_voice)
         part_text = numbers_to_words_ru(part_text)
+        part_text = _piper_dictionary_phonemes(part_text, stress_dict, piper_voice)
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf:
             piper_voice.synthesize_wav(part_text, wf)
@@ -7027,6 +7377,7 @@ def run_piper(chapters, outdir: Path, start: int, voice: str, play: bool,
             text, mode="piper", voice=voice, max_chars=max_chars,
             sentence_break_ms=sentence_break_ms, paragraph_break_ms=paragraph_break_ms,
             comma_break_ms=comma_break_ms,
+            stress_dict=stress_dict_digest(stress_dict, text),
             dialogue_voices=",".join(dialogue_voices) if dialogue_voices else "",
             attribution=(attribution.get("provider", ""), attribution.get("model", "")) if attribution else "",
         )
@@ -7040,8 +7391,6 @@ def run_piper(chapters, outdir: Path, start: int, voice: str, play: bool,
             continue
 
         print(f"[{idx}/{len(chapters)}] Озвучиваю (Piper): {title} -> {fname}")
-                **({"reference_audio": str(Path(reference_audio).resolve()),
-                    "reference_text": reference_text} if shtorm_mode and reference_audio else {}),
 
         voice_groups = resolve_voice_groups(
             text, voice, dialogue_voices, outdir, attribution=attribution,
@@ -7103,6 +7452,7 @@ def run_offline(chapters, start: int, rate: int, voice_hint: str, voice_id: str 
     пишет на диск сам по себе — говорит вслух сразу) — если не передан,
     берётся текущая папка."""
     outdir = outdir or Path(".")
+    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
     import pyttsx3
     engine = pyttsx3.init()
     engine.setProperty("rate", rate)
@@ -7138,10 +7488,6 @@ def run_offline(chapters, start: int, rate: int, voice_hint: str, voice_id: str 
                 on_progress(pos, total, 0, 1)
             engine.say(_book_stress_for_text_engine(text, stress_dict))
             engine.runAndWait()
-            elif not espeech_mode:
-                synth_text = _book_stress_for_text_engine(
-                    numbers_to_words_ru(synth_text), stress_dict,
-                )
             if on_progress:
                 on_progress(pos, total, 1, 1)
             continue
@@ -7154,6 +7500,8 @@ def run_offline(chapters, start: int, rate: int, voice_hint: str, voice_id: str 
         voice_groups = resolve_voice_groups(text, chosen or "", dialogue_voice_ids, outdir,
                                              attribution=attribution,
                                              log_fn=_make_file_logger(outdir, "offline_client.log"))
+        voice_groups = [(v, _book_stress_for_text_engine(t, stress_dict))
+                        for v, t in voice_groups]
         groups_total = len(voice_groups) or 1
         if on_progress:
             on_progress(pos, total, 0, groups_total)
@@ -7225,53 +7573,6 @@ def homograph_targets() -> set:
     except Exception:
         pass
     return t
-_PIPER_IPA_VOWELS = set("aeiouɑɐɒæəɛɜɞɪɨɵœɘʉʊʌɔɤɯɜ")
-
-
-def _piper_dictionary_phonemes(text: str, stress_dict: dict, voice) -> str:
-    """Encode dictionary stress as raw eSpeak phonemes for Piper.
-
-    Piper's Russian eSpeak frontend has no orthographic accent syntax. It
-    does accept raw phoneme blocks, so transcribe only dictionary-hit words,
-    move eSpeak's primary-stress phoneme to the dictionary-selected vowel,
-    and leave surrounding sentence phonemization intact.
-    """
-    if not stress_dict:
-        return text
-    protected, placeholders = apply_stress_dictionary_protected(text, stress_dict)
-    marked = restore_stress_placeholders(protected, placeholders)
-    word_re = re.compile(r"[А-Яа-яЁё]+(?:\+[А-Яа-яЁё]+)*", re.I)
-
-    def replace(match):
-        token = match.group(0)
-        if "+" not in token:
-            return token
-        plus_at = token.index("+")
-        plain = token.replace("+", "")
-        stressed_char_at = plus_at
-        while stressed_char_at < len(token) and token[stressed_char_at] == "+":
-            stressed_char_at += 1
-        prior_vowels = sum(ch.lower() in "аеёиоуыэюя" for ch in token[:plus_at])
-        try:
-            phoneme_groups = voice.phonemize(plain)
-            phonemes = list(phoneme_groups[0]) if len(phoneme_groups) == 1 else []
-        except Exception:
-            phonemes = []
-        vowel_indices = [i for i, phoneme in enumerate(phonemes)
-                         if phoneme.lower() in _PIPER_IPA_VOWELS]
-        if not phonemes or prior_vowels >= len(vowel_indices):
-            # Fail closed: never pass '+' to eSpeak as if it were a stress token.
-            return plain
-        phonemes = [p for p in phonemes if p != "ˈ"]
-        # Removing the prior stress marker shifts all later positions.
-        vowel_indices = [i for i, phoneme in enumerate(phonemes)
-                         if phoneme.lower() in _PIPER_IPA_VOWELS]
-        phonemes.insert(vowel_indices[prior_vowels], "ˈ")
-        return "[[" + "".join(phonemes) + "]]"
-
-    return word_re.sub(replace, marked)
-
-
 
 
 def _bbd_value(out_tok: str, target: bool = False) -> "tuple[str, bool]":
@@ -7322,7 +7623,6 @@ def scan_book_stress(chapters, silero_accentor, targets=None, log_fn=print, canc
                 hit = is_t and known
                 n_hits += hit
                 nxt = src[i + 1][1] if i + 1 < len(src) else None
-    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
                 joined = nxt is not None and para[e:nxt] != "" and para[e:nxt].strip() == ""
                 row.append((w.lower(), value, hit, joined, ci))
             n_words += len(row)
@@ -7339,7 +7639,6 @@ def derive_homograph_phrases(paras, max_phrases_per_word: int = 60,
     only_multi (default) a word is kept only when the book reads it in at least two ways. For each
     occurrence the first window (1-2 words around it) whose words occur with ONE reading of the target in
     the whole book is used, so the keys never contradict each other."""
-        part_text = _piper_dictionary_phonemes(part_text, stress_dict, piper_voice)
     readings: dict = {}                    # key -> {reading: [count, {chapters}]}
     occ: dict = {}                         # key -> [(para index, word index)]
     for pi, row in enumerate(paras):
@@ -7377,7 +7676,6 @@ def derive_homograph_phrases(paras, max_phrases_per_word: int = 60,
         for pi, wi in places:
             reading = paras[pi][wi][1]
             for (lo, hi), owners in zip(_BBD_WINDOWS, owners_by_window):
-            stress_dict=stress_dict_digest(stress_dict, text),
                 w = window(pi, wi, lo, hi)
                 if w and len(owners[w[0]]) == 1:
                     rec = picked.setdefault(w[0], [w[1], w[2], 0, reading, paras[pi][wi][4]])
@@ -7452,7 +7750,6 @@ def analyze_chapters_homographs(chapters, max_phrases_per_word: int = 60, only_m
     return entries, stats
 
 
-    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
 SUBCOMMANDS = ("fetch-models", "selftest", "serve-silero", "gui")
 
 
@@ -7500,8 +7797,6 @@ def run_subcommand(argv: "list[str]") -> int:
     if ns.command == "gui":
         from fb2_reader_gui import run_gui
         run_gui()
-        voice_groups = [(v, _book_stress_for_text_engine(t, stress_dict))
-                        for v, t in voice_groups]
         return 0
     return 2
 
@@ -7667,6 +7962,10 @@ def main():
     ap.add_argument("--yandex-voice", type=str, default="alena",
                      choices=list(YANDEX_VOICES.keys()),
                      help="голос Yandex SpeechKit (режим yandex)")
+    ap.add_argument("--yandex-livetts-voice", choices=list(YANDEX_LIVETTS_VOICES), default="irina",
+                     help="голос LiveTTS (режим yandex_livetts)")
+    ap.add_argument("--yandex-livetts-role", default="", choices=["", "neutral", "support", "sales", "formal", "casual", "narrator"],
+                     help="амплуа LiveTTS (пустое значение — амплуа по умолчанию голоса)")
     ap.add_argument("--yandex-emotion", type=str, default="",
                      help="эмоция для голосов, которые её поддерживают (ermil, jane): "
                           "good, neutral, evil — единая на всю озвучку. Игнорируется, если "
@@ -7703,6 +8002,10 @@ def main():
     ap.add_argument("--qwen-local-url", type=str, default=QWEN_TTS_LOCAL_DEFAULT_URL,
                      help=f"адрес локального Gradio-сервера Qwen3-TTS (режим qwen_tts_local), "
                           f"по умолчанию {QWEN_TTS_LOCAL_DEFAULT_URL}")
+    ap.add_argument('--qwen-local-instruct', default=QWEN_TTS_LOCAL_INSTRUCT,
+                    help='Инструкция подачи локального Qwen 1.7B; пустая строка отключает её')
+    ap.add_argument('--qwen-local-seed', type=int, default=QWEN_TTS_LOCAL_SEED,
+                    help='Фиксированный seed локального Qwen (0..2147483647)')
     ap.add_argument("--qwen-local-voice", type=str, default=QWEN_TTS_LOCAL_DEFAULT_VOICE,
                      choices=list(QWEN_TTS_LOCAL_VOICES.keys()),
                      help="голос для локального Qwen3-TTS (режим qwen_tts_local) — список "
@@ -7862,6 +8165,13 @@ def main():
                    voice=args.yandex_voice, speed=args.yandex_speed, emotion=args.yandex_emotion,
                    chapter_indices=chapter_indices, dialogue_voices=dialogue_voices,
                    attribution=attribution, smart_emotion=args.yandex_smart_emotion)
+    elif args.mode == "yandex_livetts":
+        api_key = args.yandex_api_key or os.environ.get("YANDEX_API_KEY", "")
+        folder_id = args.yandex_folder_id or os.environ.get("YANDEX_FOLDER_ID", "")
+        run_yandex(chapters, args.outdir, args.start, args.play, api_key, folder_id,
+                   voice=args.yandex_livetts_voice, speed=args.yandex_speed,
+                   chapter_indices=chapter_indices, livetts=True,
+                   livetts_role=args.yandex_livetts_role)
     elif args.mode == "genvoice":
         api_key = args.genvoice_api_key or os.environ.get("GENVOICE_API_KEY", "")
         run_genvoice(
@@ -7882,6 +8192,7 @@ def main():
         dialogue_voices = [v.strip() for v in args.qwen_dialogue_voices.split(",") if v.strip()] or None
         run_qwen_tts_local(chapters, args.outdir, args.start, args.play, args.qwen_local_url,
                             voice=args.qwen_local_voice,
+                            instruct=args.qwen_local_instruct, seed=args.qwen_local_seed,
                             chapter_indices=chapter_indices, dialogue_voices=dialogue_voices,
                             attribution=attribution)
     else:
@@ -7894,19 +8205,3 @@ if __name__ == "__main__":
     # `import fb2_reader` from the GUI must reuse this running module, not load a 2nd copy
     sys.modules.setdefault("fb2_reader", sys.modules["__main__"])
     main()
-    ap.add_argument("--yandex-livetts-voice", choices=list(YANDEX_LIVETTS_VOICES), default="irina",
-                     help="голос LiveTTS (режим yandex_livetts)")
-    ap.add_argument("--yandex-livetts-role", default="", choices=["", "neutral", "support", "sales", "formal", "casual", "narrator"],
-                     help="амплуа LiveTTS (пустое значение — амплуа по умолчанию голоса)")
-    ap.add_argument('--qwen-local-instruct', default=QWEN_TTS_LOCAL_INSTRUCT,
-                    help='Инструкция подачи локального Qwen 1.7B; пустая строка отключает её')
-    ap.add_argument('--qwen-local-seed', type=int, default=QWEN_TTS_LOCAL_SEED,
-                    help='Фиксированный seed локального Qwen (0..2147483647)')
-    elif args.mode == "yandex_livetts":
-        api_key = args.yandex_api_key or os.environ.get("YANDEX_API_KEY", "")
-        folder_id = args.yandex_folder_id or os.environ.get("YANDEX_FOLDER_ID", "")
-        run_yandex(chapters, args.outdir, args.start, args.play, api_key, folder_id,
-                   voice=args.yandex_livetts_voice, speed=args.yandex_speed,
-                   chapter_indices=chapter_indices, livetts=True,
-                   livetts_role=args.yandex_livetts_role)
-                            instruct=args.qwen_local_instruct, seed=args.qwen_local_seed,

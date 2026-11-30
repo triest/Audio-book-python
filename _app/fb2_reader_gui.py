@@ -310,8 +310,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             self.attribution_provider_var.set(self._attribution_title_by_provider[DEFAULT_ATTRIBUTION_PROVIDER])
             self.attribution_model_var.set(ATTRIBUTION_PROVIDERS[DEFAULT_ATTRIBUTION_PROVIDER]["default_model"])
             self.ollama_host_var.set("")
-        if self.stress_engine_var.get() not in ("silero", "none"):
-            self.stress_engine_var.set("silero")
+        if self.stress_engine_var.get() not in ("native", "silero", "none"):
+            self.stress_engine_var.set("native")
         self._on_model_changed()
         self._on_mode_changed()
         self._on_dialogue_toggle()
@@ -365,7 +365,7 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         """"Set Optimal Settings": the best FREE, fully local configuration (no LLM, no cloud API). Nothing local-LLM
         is touched (no port 1234 probing, no `lms load`)."""
         # --- stress: 100% local, no LLM ---
-        self.stress_engine_var.set("silero")
+        self.stress_engine_var.set("native")
         self.stress_review_var.set(True)      # review list -> review_list.json
         self.strip_mono_var.set(True)         # no "+" on one-vowel words
         self.accent_var.set(True)
@@ -1219,9 +1219,9 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         self.attribution_provider_combo.configure(state="readonly" if self.attribution_var.get() else "disabled")
 
     def _on_stress_engine_change(self):
-        # the stress flow is LLM-free: legacy values (ruaccent/ollama/lmstudio/hybrid/silero_stress) -> silero
-        if self.stress_engine_var.get() not in ("silero", "none"):
-            self.stress_engine_var.set("silero")
+        # Stress is LLM-free; legacy values map to the layered silero mode.
+        if self.stress_engine_var.get() not in ("native", "silero", "none"):
+            self.stress_engine_var.set("native")
         # The visible choice is the single source of truth. Keep the hidden
         # legacy variable in sync for old settings and synthesis call sites.
         self.accent_var.set(self.stress_engine_var.get() != "none")

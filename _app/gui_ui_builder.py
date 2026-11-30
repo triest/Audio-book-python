@@ -946,12 +946,13 @@ class UIBuilderMixin:
         # Внутри хранится короткий ключ движка (он же в настройках и CLI), а
         # в списке показываются понятные подписи.
         _stress_labels = {
-            "silero": "Silero: встроенные ударения v5.6 + словарь (рекомендуется)",
-            "none": "Только словарь (без автоматического угадывания)",
+            "native": "Silero: встроенные ударения + словарь имён (рекомендуется)",
+            "silero": "Словарь + silero-stress + встроенные ударения Silero",
+            "none": "Только словарь (без автоматических ударений)",
         }
         _stress_by_label = {v: k for k, v in _stress_labels.items()}
-        self.stress_engine_var = tk.StringVar(value="silero")
-        self._stress_label_var = tk.StringVar(value=_stress_labels["silero"])
+        self.stress_engine_var = tk.StringVar(value="native")
+        self._stress_label_var = tk.StringVar(value=_stress_labels["native"])
         self.stress_engine_combo = ttk.Combobox(
             intonation, textvariable=self._stress_label_var, state="readonly", width=46,
             values=list(_stress_labels.values()),
@@ -1151,7 +1152,6 @@ class UIBuilderMixin:
         )
         self.cosyvoice_engine_combo.pack(side="left", padx=(6, 0))
         self.cosyvoice_engine_combo.bind("<<ComboboxSelected>>", self._on_cosyvoice_engine_changed)
-        ttk.Label(
         model_row = ttk.Frame(pad)
         model_row.pack(fill="x", pady=(0, 8))
         ttk.Label(model_row, text="Модель VoxCPM:").pack(side="left")
@@ -1173,6 +1173,7 @@ class UIBuilderMixin:
         # model switch inside the existing VoxCPM2/CosyVoice modes.
         model_row.pack_forget()
         self.voxcpm_model_hint.pack_forget()
+        ttk.Label(
             pad,
             text="Эта вкладка управляет голосовыми профилями службы CosyVoice. "
                  "Профили хранятся на службе и доступны её совместимым движкам без "
@@ -1270,7 +1271,7 @@ class UIBuilderMixin:
         self._refresh_cosyvoice_voices_listbox()
     def _bind_events(self):
         self.mode_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_mode_changed(prewarm=True))
-        self.model_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_model_changed())
         self.voice_combo.bind("<<ComboboxSelected>>", self._on_libra_voice_selected, add="+")
         self.voice_combo.bind("<<ComboboxSelected>>", self._on_supertonic3_voice_selected, add="+")
+        self.model_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_model_changed())
         self.protocol("WM_DELETE_WINDOW", self._on_close)

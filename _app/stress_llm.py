@@ -35,13 +35,18 @@ def ensure_builtin_service(timeout: float = 90.0) -> None:
     import subprocess
     import sys
     from pathlib import Path
-    root = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-    py = root / ".venv_llm" / "Scripts" / "python.exe"
-    script = root / "llm_rest_service.py"
+    app_dir = Path(__file__).resolve().parent
+    project_root = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+                    else app_dir.parent)
+    if getattr(sys, "frozen", False):
+        app_dir = project_root / "_app"
+    py = project_root / ".venv_llm" / "Scripts" / "python.exe"
+    script = app_dir / "llm_rest_service.py"
     if not py.exists() or not script.exists():
         raise RuntimeError("Встроенная LLM не установлена: запустите install.bat (создаст .venv_llm и скачает модель ~4.7 ГБ).")
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    _builtin_proc = subprocess.Popen([str(py), str(script), "--port", str(BUILTIN_PORT)], cwd=str(root), creationflags=flags)
+    _builtin_proc = subprocess.Popen([str(py), str(script), "--port", str(BUILTIN_PORT)],
+                                     cwd=str(project_root), creationflags=flags)
     atexit.register(lambda: _builtin_proc and _builtin_proc.poll() is None and _builtin_proc.terminate())
     import time
     end = time.time() + timeout
