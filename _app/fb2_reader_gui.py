@@ -23,6 +23,7 @@ from fb2_reader import (
     DEFAULT_ATTRIBUTION_MODEL, ATTRIBUTION_PROVIDERS, DEFAULT_ATTRIBUTION_PROVIDER,
     TTS_MODES,
     YANDEX_VOICES,
+    YANDEX_LIVETTS_ROLES,
     PIPER_VOICES,
     PIPER_DEFAULT_VOICE,
     COSYVOICE_DEFAULT_REST_URL,
@@ -33,6 +34,13 @@ from fb2_reader import (
     QWEN_TTS_LOCAL_DEFAULT_URL,
     QWEN_TTS_LOCAL_VOICES,
     QWEN_TTS_LOCAL_DEFAULT_VOICE,
+    LIBRA_TTS_DEFAULT_URL,
+    LIBRA_TTS_DEFAULT_VOICE,
+    LIBRA_TTS_VOICES,
+    LIBRA_TTS_STYLE_LABELS,
+    SUPERTONIC3_DEFAULT_URL,
+    SUPERTONIC3_DEFAULT_VOICE,
+    SUPERTONIC3_VOICES,
     book_manual_stress_overrides_path,
     stress_dry_run,
     _load_character_voice_map,
@@ -51,6 +59,8 @@ from fb2_reader import (
     run_genvoice,
     run_qwen_tts,
     run_qwen_tts_local,
+    run_libra_tts,
+    run_supertonic3,
 )
 from silero_config import (
     DEFAULT_SILERO_MODEL,
@@ -87,7 +97,10 @@ from gui_shared import (
     COSYVOICE3_DEFAULT_REST_URL,
     COSYVOICE3_EXPECTED_SERVICE_VERSION,
     VOXCPM_EXPECTED_SERVICE_VERSION,
+    VOXCPM_MODEL_BASE,
     KOKORO_EXPECTED_SERVICE_VERSION,
+    LIBRA_EXPECTED_SERVICE_VERSION,
+    SUPERTONIC3_EXPECTED_SERVICE_VERSION,
     _app_dir,
     _write_log_file,
     _log_exception_to_file,
@@ -131,15 +144,20 @@ LEGACY_SETTINGS_PATH = _app_dir() / "fb2_reader_settings.json"
 SETTINGS_FIELDS = [
     "mode_var", "model_var", "start_var", "outdir_var", "play_var",
     "sample_rate_var", "rest_url_var", "auto_start_rest_var", "rate_var",
-    "cosyvoice_rest_url_var", "cosyvoice_engine_var",
+    "cosyvoice_rest_url_var", "cosyvoice_engine_var", "voxcpm_model_var",
+    "voxcpm_reference_audio_var", "voxcpm_reference_text_var",
     "sentence_break_var", "paragraph_break_var", "comma_break_var",
     "accent_var", "yo_var", "emphasis_var", "stress_engine_var", "kokoro_stress_mode_var",
     "smart_emotion_var",
     "yandex_api_key_var", "yandex_folder_id_var", "yandex_voice_var", "yandex_speed_var",
     "yandex_emotion_var", "yandex_smart_emotion_var",
+    "yandex_livetts_voice_var", "yandex_livetts_speed_var", "yandex_livetts_role_var",
     "genvoice_api_key_var", "genvoice_voice_id_var", "genvoice_speed_var",
     "qwen_api_key_var", "qwen_voice_var",
     "qwen_local_url_var", "qwen_local_start_cmd_var", "qwen_local_auto_stop_var",
+    "qwen_local_instruct_var", "qwen_local_seed_var",
+    "libra_voice_var", "libra_style_var", "libra_pace_var", "libra_seed_var",
+    "supertonic3_voice_var", "supertonic3_speed_var", "supertonic3_steps_var",
     "dialogue_var", "attribution_var", "attribution_provider_var",
     "attribution_api_key_var", "attribution_model_var", "attribution_folder_id_var",
     "ollama_host_var", "sv_llm_backend_var", "sv_llm_model_var",
@@ -181,6 +199,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         self._cosyvoice3_proc: subprocess.Popen | None = None
         self._qwen_local_proc: subprocess.Popen | None = None
         self._qwen_local_started_by_us = False
+        self._libra_proc: subprocess.Popen | None = None
+        self._supertonic3_proc: subprocess.Popen | None = None
         self._mixer_ready = False
 
         # Запоминаем последнюю папку, открытую в каждом отдельном диалоге
@@ -285,7 +305,7 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             self._last_dirs = {str(k): str(v) for k, v in last_dirs.items()}
         # mode_var/model_var могли поменяться — обновить зависящие от них
         # виджеты (список голосов, доступность полей и т.п.)
-        # legacy configs: LM Studio/Ollama/Qwen attribution provider or stress engine -> Yandex / silero
+        # Legacy attribution providers and stress engine values -> current modes.
         if self.attribution_provider_var.get() not in self._attribution_provider_by_title:
             self.attribution_provider_var.set(self._attribution_title_by_provider[DEFAULT_ATTRIBUTION_PROVIDER])
             self.attribution_model_var.set(ATTRIBUTION_PROVIDERS[DEFAULT_ATTRIBUTION_PROVIDER]["default_model"])
@@ -731,9 +751,11 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
 
     def _on_mode_changed(self, prewarm: bool = False):
         mode = self._current_mode()
+        if mode in ("shtorm_voxcpm2", "supertonic3") and self.stress_engine_var.get() == "native":
+            self.stress_engine_var.set("silero")
         self.mode_desc.configure(text=TTS_MODES.get(mode, ""))
         self._update_mode_dependent_widgets()
-        if mode in ("cosyvoice", "voxcpm2", "f5_tts", "kokoro_ru"):
+        if mode in ("cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru"):
             self._on_cosyvoice_engine_changed()
         elif prewarm and mode == "silero_rest":
             # Start the cold PyTorch import while the user is still adjusting
@@ -759,11 +781,15 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
 
     def _update_mode_dependent_widgets(self):
         mode = self._current_mode()
-        model_service_mode = mode in ("cosyvoice", "voxcpm2", "f5_tts", "kokoro_ru")
+        model_service_mode = mode in ("cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru")
+        libra_mode = mode == "libra_tts"
+        supertonic3_mode = mode == "supertonic3"
         silero_like = mode in ("silero", "silero_rest")
-        pauses_supported = mode in ("silero", "silero_rest", "cosyvoice", "voxcpm2", "f5_tts", "kokoro_ru", "piper")
-        silero_stress_supported = silero_like
+        shtorm_stress_supported = mode == "shtorm_voxcpm2"
+        pauses_supported = mode in ("silero", "silero_rest", "cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru", "piper")
+        silero_stress_supported = silero_like or shtorm_stress_supported or supertonic3_mode
         kokoro_stress_supported = mode == "kokoro_ru"
+        stress_controls_supported = silero_stress_supported or kokoro_stress_supported
         asr_repair_supported = mode == "silero_rest"
         self.model_combo.configure(state="readonly" if silero_like else "disabled")
         self.rest_url_entry.configure(state="normal" if mode == "silero_rest" else "disabled")
@@ -785,6 +811,15 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         )
         self.smart_emotion_check.configure(state="normal" if mode == "silero_rest" else "disabled")
         self.yandex_smart_emotion_check.configure(state="normal" if mode == "yandex" else "disabled")
+        if hasattr(self, "voxcpm_model_combo"):
+            self.voxcpm_model_combo.configure(state="disabled")
+        if hasattr(self, "voxcpm_model_hint"):
+            self.voxcpm_model_hint.configure(state="disabled")
+        for widget_name in ("voxcpm_reference_audio_entry", "voxcpm_reference_text_entry",
+                            "voxcpm_reference_browse"):
+            widget = getattr(self, widget_name, None)
+            if widget is not None:
+                widget.configure(state="normal" if shtorm_stress_supported else "disabled")
         self.optimal_settings_button.configure(state="normal" if silero_stress_supported else "disabled")
         self.open_stress_dict_button.configure(
             state="normal" if silero_stress_supported or kokoro_stress_supported else "disabled"
@@ -795,10 +830,27 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         # keeping it disabled prevents a checked but ignored option.
         self.attribution_check.configure(state="disabled")
 
-        yandex_field_state = "normal" if mode == "yandex" else "disabled"
+        is_yandex = mode == "yandex"
+        is_livetts = mode == "yandex_livetts"
+        self._yandex_frame.configure(text="Yandex LiveTTS (API v3)" if is_livetts else "Yandex SpeechKit (режим yandex)")
+        yandex_field_state = "normal" if is_yandex or is_livetts else "disabled"
         self.yandex_api_key_entry.configure(state=yandex_field_state)
         self.yandex_folder_id_entry.configure(state=yandex_field_state)
-        self.yandex_voice_combo.configure(state="readonly" if mode == "yandex" else "disabled")
+        self.yandex_voice_combo.configure(state="readonly" if is_yandex else "disabled")
+        self.yandex_livetts_voice_combo.configure(state="readonly" if is_livetts else "disabled")
+        self.yandex_livetts_speed_spin.configure(state="normal" if is_livetts else "disabled")
+        self.yandex_livetts_role_combo.configure(state="readonly" if is_livetts else "disabled")
+        for row in (2, 3, 4, 5, 6, 7, 8):
+            for widget in self._yandex_frame.grid_slaves(row=row):
+                col = int(widget.grid_info().get("column", 0))
+                if is_livetts:
+                    hide = (row in (2, 6, 7, 8) or (row == 4 and col == 1))
+                else:
+                    hide = (row in (3, 5) or (row == 4 and col == 2))
+                if hide:
+                    widget.grid_remove()
+                else:
+                    widget.grid()
 
         genvoice_field_state = "normal" if mode == "genvoice" else "disabled"
         self.genvoice_api_key_entry.configure(state=genvoice_field_state)
@@ -811,9 +863,17 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         self.qwen_local_start_cmd_entry.configure(state=qwen_local_field_state)
         self.qwen_local_start_cmd_btn.configure(state=qwen_local_field_state)
         self.qwen_local_auto_stop_check.configure(state=qwen_local_field_state)
+        self.qwen_local_instruct_entry.configure(state=qwen_local_field_state)
+        self.qwen_local_seed_spin.configure(state=qwen_local_field_state)
+        self.qwen_local_builtin_btn.configure(state=qwen_local_field_state)
         self.qwen_voice_combo.configure(
             state="readonly" if mode in ("qwen_tts", "qwen_tts_local") else "disabled"
         )
+        self.libra_style_combo.configure(state="readonly" if libra_mode else "disabled")
+        self.libra_pace_combo.configure(state="readonly" if libra_mode else "disabled")
+        self.libra_seed_spin.configure(state="normal" if libra_mode else "disabled")
+        self.supertonic3_speed_spin.configure(state="normal" if supertonic3_mode else "disabled")
+        self.supertonic3_steps_spin.configure(state="normal" if supertonic3_mode else "disabled")
         if mode in ("qwen_tts", "qwen_tts_local"):
             self._refresh_qwen_voice_list(mode)
 
@@ -834,28 +894,45 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         self._yandex_frame.pack_forget()
         self._genvoice_frame.pack_forget()
         self._qwen_frame.pack_forget()
+        self._libra_frame.pack_forget()
+        self._supertonic3_frame.pack_forget()
+        self._shtorm_reference_frame.pack_forget()
         self._intonation_frame.pack_forget()
-        if mode == "yandex":
+        self._intonation_frame.configure(
+            text="Ударения Supertonic 3" if supertonic3_mode else "Интонация, ударения и паузы"
+        )
+        if mode in ("yandex", "yandex_livetts"):
             self._yandex_frame.pack(fill="x", pady=(8, 0))
         elif mode == "genvoice":
             self._genvoice_frame.pack(fill="x", pady=(8, 0))
         if mode in ("qwen_tts", "qwen_tts_local"):
             self._qwen_frame.pack(fill="x", pady=(8, 0))
-        if pauses_supported:
+        if libra_mode:
+            self._libra_frame.pack(fill="x", pady=(8, 0))
+        if supertonic3_mode:
+            self._supertonic3_frame.pack(fill="x", pady=(8, 0))
+        if shtorm_stress_supported:
+            self._shtorm_reference_frame.pack(fill="x", pady=(8, 0))
+        if pauses_supported or stress_controls_supported:
             self._intonation_frame.pack(fill="x", pady=(8, 0))
+        self._show_row(
+            self.comma_break_label, self.comma_break_spin,
+            self.sentence_break_label, self.sentence_break_spin,
+            self.paragraph_break_label, self.paragraph_break_spin,
+            show=pauses_supported,
+        )
         # "Усиливать интонацию «?!»" — это SSML-фича самого Silero REST;
         # ударения/"ё" — фичи самого Silero — у CosyVoice ничего этого нет,
         # прячем эти конкретные строки внутри общей рамки интонации.
         # The mode specific controls keep Silero's and Kokoro's accentors distinct.
         self._show_row(
             self.stress_engine_label, self.stress_engine_combo, self.stress_engine_hint,
-            show=silero_like,
+            show=silero_stress_supported,
         )
         self._show_row(
             self.kokoro_stress_label, self.kokoro_stress_combo, self.kokoro_stress_hint,
             show=kokoro_stress_supported,
         )
-        stress_controls_supported = silero_stress_supported or kokoro_stress_supported
         self._show_row(
             self.stress_review_check, self.strip_mono_check,
             self.optimal_settings_button, self.open_stress_dict_button,
@@ -863,6 +940,10 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         )
         self._show_row(self.yo_check, show=silero_like)
         self._show_row(self.emphasis_check, show=mode == "silero_rest")
+        self._show_row(
+            self.smart_emotion_check, self.smart_emotion_description,
+            show=mode == "silero_rest",
+        )
 
         if mode in ("silero", "silero_rest"):
             self._set_silero_voices()
@@ -870,8 +951,15 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             self._set_offline_voices()
         elif mode == "yandex":
             self._set_yandex_voice_placeholder()
+        elif mode == "yandex_livetts":
+            self.voice_combo.configure(values=["см. блок «Yandex LiveTTS» ниже"], state="disabled")
+            self.voice_combo.current(0)
         elif mode in ("qwen_tts", "qwen_tts_local"):
             self._set_qwen_voice_placeholder()
+        elif libra_mode:
+            self._set_libra_voices()
+        elif supertonic3_mode:
+            self._set_supertonic3_voices()
         elif model_service_mode:
             self._set_cosyvoice_voices()
             if not self._cosyvoice_voices and not self._cosyvoice_refresh_scheduled:
@@ -908,9 +996,63 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             return "alena"
         return self._yandex_voice_keys[idx]
 
+    def _selected_yandex_livetts_voice(self) -> str:
+        return self.yandex_livetts_voice_var.get().split(" — ", 1)[0].strip()
+
+    def _update_livetts_role_options(self, _event=None):
+        voice = self._selected_yandex_livetts_voice()
+        roles = ["(по умолчанию)", *YANDEX_LIVETTS_ROLES.get(voice, ())]
+        self.yandex_livetts_role_combo.configure(values=roles)
+        if self.yandex_livetts_role_var.get() not in roles:
+            self.yandex_livetts_role_var.set("(по умолчанию)")
+
     def _set_qwen_voice_placeholder(self):
         self.voice_combo.configure(values=["см. блок «Qwen3-TTS» ниже"], state="disabled")
         self.voice_combo.current(0)
+
+    def _set_libra_voices(self):
+        self._libra_voice_keys = list(LIBRA_TTS_VOICES)
+        labels = [f"{key} — {LIBRA_TTS_VOICES[key]}" for key in self._libra_voice_keys]
+        self.voice_combo.configure(values=labels, state="readonly")
+        selected = self.libra_voice_var.get()
+        index = self._libra_voice_keys.index(selected) if selected in self._libra_voice_keys else self._libra_voice_keys.index("nina")
+        self.voice_combo.current(index)
+
+    def _on_libra_voice_selected(self, _event=None):
+        if self._current_mode() == "libra_tts":
+            self.libra_voice_var.set(self._selected_libra_voice())
+
+    def _selected_libra_voice(self) -> str:
+        keys = getattr(self, "_libra_voice_keys", list(LIBRA_TTS_VOICES))
+        index = self.voice_combo.current()
+        return keys[index] if 0 <= index < len(keys) else "nina"
+
+    def _selected_libra_style(self) -> str:
+        index = self.libra_style_combo.current()
+        keys = self._libra_style_keys
+        return keys[index] if 0 <= index < len(keys) else "warm"
+
+    def _selected_libra_pace(self) -> str:
+        return {"Обычный": "", "Медленный": "slow", "Быстрый": "fast"}.get(
+            self.libra_pace_var.get(), ""
+        )
+
+    def _set_supertonic3_voices(self):
+        self._supertonic3_voice_keys = list(SUPERTONIC3_VOICES)
+        labels = [f"{key} — {SUPERTONIC3_VOICES[key]}" for key in self._supertonic3_voice_keys]
+        self.voice_combo.configure(values=labels, state="readonly")
+        selected = self.supertonic3_voice_var.get()
+        index = self._supertonic3_voice_keys.index(selected) if selected in self._supertonic3_voice_keys else self._supertonic3_voice_keys.index(SUPERTONIC3_DEFAULT_VOICE)
+        self.voice_combo.current(index)
+
+    def _on_supertonic3_voice_selected(self, _event=None):
+        if self._current_mode() == "supertonic3":
+            self.supertonic3_voice_var.set(self._selected_supertonic3_voice())
+
+    def _selected_supertonic3_voice(self) -> str:
+        keys = getattr(self, "_supertonic3_voice_keys", list(SUPERTONIC3_VOICES))
+        index = self.voice_combo.current()
+        return keys[index] if 0 <= index < len(keys) else SUPERTONIC3_DEFAULT_VOICE
 
     def _refresh_qwen_voice_list(self, mode: str):
         """Список голосов у облачного (DashScope) и локального (свой
@@ -948,7 +1090,11 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             return list(self._yandex_voice_keys)
         if mode in ("qwen_tts", "qwen_tts_local"):
             return list(self._qwen_voice_keys)
-        if mode in ("cosyvoice", "voxcpm2", "f5_tts", "kokoro_ru"):
+        if mode == "libra_tts":
+            return list(LIBRA_TTS_VOICES)
+        if mode == "supertonic3":
+            return list(SUPERTONIC3_VOICES)
+        if mode in ("cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru"):
             return list(self._cosyvoice_voices)
         if mode == "piper":
             return list(self._piper_voice_keys) or list(PIPER_VOICES.keys())
@@ -962,8 +1108,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         mode = self._current_mode()
         self.dialogue_list.delete(0, "end")
         supported = mode in (
-            "silero", "silero_rest", "offline", "yandex", "qwen_tts", "qwen_tts_local",
-            "cosyvoice", "voxcpm2", "f5_tts", "kokoro_ru", "piper",
+            "silero", "silero_rest", "offline", "yandex", "qwen_tts", "qwen_tts_local", "libra_tts", "supertonic3",
+            "cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru", "piper",
         )
 
         if mode in ("silero", "silero_rest"):
@@ -985,7 +1131,13 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             qwen_voices = QWEN_TTS_LOCAL_VOICES if mode == "qwen_tts_local" else QWEN_TTS_VOICES
             for k, v in qwen_voices.items():
                 self.dialogue_list.insert("end", f"{k} — {v}")
-        elif mode in ("cosyvoice", "voxcpm2", "f5_tts", "kokoro_ru"):
+        elif mode == "libra_tts":
+            for k, v in LIBRA_TTS_VOICES.items():
+                self.dialogue_list.insert("end", f"{k} — {v}")
+        elif mode == "supertonic3":
+            for k, v in SUPERTONIC3_VOICES.items():
+                self.dialogue_list.insert("end", f"{k} — {v}")
+        elif mode in ("cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru"):
             for k in self._cosyvoice_voices:
                 self.dialogue_list.insert("end", k)
             if len(self._cosyvoice_voices) < 2:
@@ -1250,14 +1402,20 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         mode = self._current_mode()
         if mode == "yandex":
             main_voice = self._selected_yandex_voice()
+        elif mode == "yandex_livetts":
+            main_voice = "irina"
         elif mode in ("qwen_tts", "qwen_tts_local"):
             main_voice = self._selected_qwen_voice()
         elif mode in ("silero", "silero_rest"):
             main_voice = self._selected_silero_speaker()
         elif mode == "offline":
             main_voice = self._selected_offline_voice_id()
-        elif mode in ("cosyvoice", "voxcpm2", "f5_tts", "kokoro_ru"):
+        elif mode in ("cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru"):
             main_voice = self._selected_cosyvoice_voice()
+        elif mode == "libra_tts":
+            main_voice = self._selected_libra_voice()
+        elif mode == "supertonic3":
+            main_voice = self._selected_supertonic3_voice()
         elif mode == "piper":
             main_voice = self._selected_piper_voice()
         else:
@@ -1488,7 +1646,10 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                                chapter_indices=chapter_indices, char_ranges=char_ranges,
                                dialogue_voices=dialogue_voices,
                                should_stop=lambda: self._stop_requested,
-                               play_fn=self._embedded_play)
+                               play_fn=self._embedded_play,
+                               book_stress_overrides_path=(
+                                   book_manual_stress_overrides_path(self.book_path) if self.book_path else None
+                               ))
                 elif mode == "silero":
                     run_silero(
                         self.chapters,
@@ -1565,7 +1726,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                         stress_review=self.stress_review_var.get(),
                         asr_repair=self.asr_repair_var.get(),
                     )
-                elif mode == "yandex":
+                elif mode in ("yandex", "yandex_livetts"):
+                    is_livetts = mode == "yandex_livetts"
                     run_yandex(
                         self.chapters,
                         outdir,
@@ -1573,8 +1735,10 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                         play,
                         self.yandex_api_key_var.get().strip(),
                         self.yandex_folder_id_var.get().strip(),
-                        voice=self._selected_yandex_voice(),
-                        speed=float(self.yandex_speed_var.get()),
+                        voice=(self._selected_yandex_livetts_voice() if is_livetts
+                               else self._selected_yandex_voice()),
+                        speed=float(self.yandex_livetts_speed_var.get() if is_livetts
+                                    else self.yandex_speed_var.get()),
                         emotion=self.yandex_emotion_var.get().strip(),
                         on_progress=self._on_synthesis_progress,
                         chapter_indices=chapter_indices,
@@ -1585,6 +1749,12 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                         play_fn=self._embedded_play,
                         smart_emotion=False,
                         emotion_attribution=self._selected_attribution(ignore_checkbox=True),
+                        livetts=is_livetts,
+                        livetts_role=(self.yandex_livetts_role_var.get()
+                                      if self.yandex_livetts_role_var.get() != "(по умолчанию)" else ""),
+                        book_stress_overrides_path=(
+                            book_manual_stress_overrides_path(self.book_path) if self.book_path else None
+                        ),
                     )
                 elif mode == "genvoice":
                     run_genvoice(
@@ -1617,17 +1787,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                         attribution=attribution,
                         should_stop=lambda: self._stop_requested,
                         play_fn=self._embedded_play,
-                        stress_engine=(
-                            "silero"
-                            if mode == "kokoro_ru"
-                            and self.kokoro_stress_mode_var.get() == "silero_ruaccent"
-                            else "none"
-                        ),
-                        strip_monosyllables=self.strip_mono_var.get(),
-                        stress_review=(self.stress_review_var.get() if mode == "kokoro_ru" else False),
                         book_stress_overrides_path=(
-                            book_manual_stress_overrides_path(self.book_path)
-                            if mode == "kokoro_ru" and self.book_path else None
+                            book_manual_stress_overrides_path(self.book_path) if self.book_path else None
                         ),
                     )
                 elif mode == "qwen_tts_local":
@@ -1652,6 +1813,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                             play,
                             q_local_url,
                             voice=self._selected_qwen_voice(),
+                            instruct=self.qwen_local_instruct_var.get().strip(),
+                            seed=self.qwen_local_seed_var.get(),
                             on_progress=self._on_synthesis_progress,
                             chapter_indices=chapter_indices,
                             char_ranges=char_ranges,
@@ -1659,15 +1822,72 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                             attribution=attribution,
                             should_stop=lambda: self._stop_requested,
                             play_fn=self._embedded_play,
+                            book_stress_overrides_path=(
+                                book_manual_stress_overrides_path(self.book_path) if self.book_path else None
+                            ),
                         )
                     finally:
                         if self.qwen_local_auto_stop_var.get():
                             self._stop_qwen_local_service()
-                elif mode in ("cosyvoice", "voxcpm2", "f5_tts", "kokoro_ru"):
+                elif mode == "libra_tts":
+                    self._post_ui(lambda: self.log(
+                        "Проверяю локальный сервис Libra-TTS (первая загрузка модели может занять несколько минут)…"
+                    ))
+                    if not self._ensure_libra_service_running():
+                        raise RuntimeError(
+                            "Не удалось запустить Libra-TTS. Проверьте install.bat libra и "
+                            "последние строки журнала сервиса."
+                        )
+                    style = self._selected_libra_style()
+                    run_libra_tts(
+                        self.chapters, outdir, start, play, LIBRA_TTS_DEFAULT_URL,
+                        voice=self._selected_libra_voice(), style=style,
+                        pace=self._selected_libra_pace(), seed=self.libra_seed_var.get(),
+                        on_progress=self._on_synthesis_progress,
+                        chapter_indices=chapter_indices, char_ranges=char_ranges,
+                        dialogue_voices=dialogue_voices, attribution=attribution,
+                        should_stop=lambda: self._stop_requested, play_fn=self._embedded_play,
+                        book_stress_overrides_path=(
+                            book_manual_stress_overrides_path(self.book_path) if self.book_path else None
+                        ),
+                    )
+                elif mode == "supertonic3":
+                    self._post_ui(lambda: self.log(
+                        "Проверяю локальный сервис Supertonic 3 (первая загрузка может занять несколько минут)…"
+                    ))
+                    if not self._ensure_supertonic3_service_running():
+                        raise RuntimeError(
+                            "Не удалось запустить Supertonic 3. Проверьте install.bat supertonic и "
+                            "последние строки журнала сервиса."
+                        )
+                    run_supertonic3(
+                        self.chapters, outdir, start, play, SUPERTONIC3_DEFAULT_URL,
+                        voice=self._selected_supertonic3_voice(),
+                        speed=float(self.supertonic3_speed_var.get()),
+                        steps=int(self.supertonic3_steps_var.get()),
+                        on_progress=self._on_synthesis_progress,
+                        chapter_indices=chapter_indices, char_ranges=char_ranges,
+                        dialogue_voices=dialogue_voices, attribution=attribution,
+                        should_stop=lambda: self._stop_requested, play_fn=self._embedded_play,
+                        stress_engine=self.stress_engine_var.get(),
+                        strip_monosyllables=self.strip_mono_var.get(),
+                        stress_review=self.stress_review_var.get(),
+                        book_stress_overrides_path=(
+                            book_manual_stress_overrides_path(self.book_path) if self.book_path else None
+                        ),
+                    )
+                elif mode in ("cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru"):
                     cv_rest_url = self.cosyvoice_rest_url_var.get().strip() or COSYVOICE_DEFAULT_REST_URL
+                    if mode == "shtorm_voxcpm2" and not self.voxcpm_reference_audio_var.get().strip():
+                        raise RuntimeError(
+                            "Для стабильного тембра Shtorm выберите образец голоса 5–15 секунд "
+                            "в настройках отдельного режима Shtorm VoxCPM2. Без него модель "
+                            "сэмплирует новый голос для каждого фрагмента."
+                        )
                     if self._rest_url_is_local(cv_rest_url):
                         service_label = {
                             "voxcpm2": "VoxCPM2",
+                            "shtorm_voxcpm2": "Shtorm-VoxCPM2-RU",
                             "f5_tts": "F5-TTS",
                             "kokoro_ru": "Kokoro-RU",
                         }.get(mode, "CosyVoice")
@@ -1705,6 +1925,16 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                         attribution=attribution,
                         should_stop=lambda: self._stop_requested,
                         play_fn=self._embedded_play,
+                        stress_engine=self.stress_engine_var.get(),
+                        strip_monosyllables=self.strip_mono_var.get(),
+                        stress_review=self.stress_review_var.get(),
+                        book_stress_overrides_path=(
+                            book_manual_stress_overrides_path(self.book_path) if self.book_path else None
+                        ),
+                        reference_audio=(self.voxcpm_reference_audio_var.get().strip()
+                                         if mode == "shtorm_voxcpm2" else ""),
+                        reference_text=(self.voxcpm_reference_text_var.get().strip()
+                                        if mode == "shtorm_voxcpm2" else ""),
                     )
                     if cv_stats:
                         total_bad = cv_stats.get("failed_fragments", 0) + cv_stats.get("silent_fragments", 0)
@@ -1734,6 +1964,9 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                         attribution=attribution,
                         should_stop=lambda: self._stop_requested,
                         play_fn=self._embedded_play,
+                        book_stress_overrides_path=(
+                            book_manual_stress_overrides_path(self.book_path) if self.book_path else None
+                        ),
                     )
                 else:
                     run_offline(
@@ -1749,6 +1982,9 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                         attribution=attribution,
                         outdir=outdir,
                         should_stop=lambda: self._stop_requested,
+                        book_stress_overrides_path=(
+                            book_manual_stress_overrides_path(self.book_path) if self.book_path else None
+                        ),
                     )
                 if not self._stop_requested:
                     if self._synthesis_had_failures:
@@ -1824,6 +2060,16 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             if not messagebox.askyesno("Выход", "Озвучка ещё идёт. Закрыть приложение?"):
                 return
         self._save_settings()
+        if self._libra_proc is not None and self._libra_proc.poll() is None:
+            try:
+                self._libra_proc.terminate()
+            except Exception:
+                pass
+        if self._supertonic3_proc is not None and self._supertonic3_proc.poll() is None:
+            try:
+                self._supertonic3_proc.terminate()
+            except Exception:
+                pass
         if self._rest_proc is not None and self._rest_proc.poll() is None:
             if messagebox.askyesno(
                 "Сервис Silero REST",

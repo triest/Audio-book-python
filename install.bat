@@ -14,6 +14,12 @@ rem installer script's own scaffolding text is in English.
 
 setlocal enabledelayedexpansion
 
+rem Fast path for setting up only the optional local LLM stack.
+if "%AUDIOBOOK_INSTALL_LLM_ONLY%"=="1" (
+    set "AUDIOBOOK_INSTALL_LLM=1"
+    goto :llm_install
+)
+
 rem Optional environments are opt-in so ESpeech-only users do not download
 rem XTTS/ASR weights, CosyVoice3, local LLM or unrelated TTS stacks.
 rem AUDIOBOOK_INSTALL_ESPEECH_ASR=1 enables Whisper/Transformers ASR.
@@ -47,12 +53,16 @@ rem lock each other's logs. Forward the original arguments to the child.
 rem INSTALL_LOG_TEE prevents the re-launch from looping forever.
 if not defined INSTALL_LOG_TEE (
     set "INSTALL_LOG_TEE=1"
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "$log=Join-Path '%~dp0' ('install_log_'+(Get-Date -Format 'yyyyMMdd_HHmmss_fff')+'.txt'); & '%~f0' %* 2>&1 | Tee-Object -FilePath $log"
-    exit /b
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$log=Join-Path '%~dp0' ('install_log_'+(Get-Date -Format 'yyyyMMdd_HHmmss_fff')+'.txt'); & '%~f0' %* 2>&1 | Tee-Object -FilePath $log; exit $LASTEXITCODE"
+    exit /b !ERRORLEVEL!
 )
 
 if defined AUDIOBOOK_INSTALL_KOKORO_ONLY goto :kokoro_only
+if /i "%~1"=="qwen" goto :qwen_only
 if /i "%~1"=="f5" goto :f5_only
+if /i "%~1"=="libra" goto :libra_only
+if /i "%~1"=="supertonic" goto :supertonic_only
+if /i "%~1"=="voxcpm-shtorm" goto :voxcpm_shtorm_only
 
 echo ===============================================
 echo   FB2 Audiobook Reader - installing dependencies
@@ -674,10 +684,9 @@ echo.
 
 rem ===============================================
 rem   Built-in local LLM (llama-cpp-python + Qwen2.5-7B-Instruct GGUF)
-rem   Optional, SEPARATE environment (.venv_llm). Used only by the
-rem   "Ask LLM" button on the stress-review tab - the audiobook
-rem   pipeline itself stays LLM-free. Prebuilt CUDA 12.4 wheel (no
-rem   compiler needed). Failures here are NOT fatal.
+rem   Optional, SEPARATE environment (.venv_llm). Used by smart emotion
+rem   and the "Ask LLM" button. Prebuilt CUDA 12.4 wheel; no compiler
+rem   needed. Failures here are NOT fatal.
 rem ===============================================
 echo.
 echo ===============================================
@@ -693,6 +702,7 @@ for %%V in (3.11 3.12 3.10) do (
         py -%%V --version >nul 2>nul
         if not errorlevel 1 set "LLM_PYLAUNCHER=py -%%V"
     )
+:llm_install
 )
 if not defined LLM_PYLAUNCHER (
     echo WARNING: Python 3.10-3.12 not found - built-in LLM will not be available.
@@ -712,11 +722,11 @@ if errorlevel 1 (
     goto :llm_done
 )
 "%LLM_PY%" -m pip install "nvidia-cuda-runtime-cu12==12.4.*" "nvidia-cublas-cu12==12.4.*" fastapi uvicorn huggingface_hub
-"%LLM_PY%" "%~dp0llm_rest_service.py" --download
+"%LLM_PY%" "%~dp0_app\llm_rest_service.py" --download
 if errorlevel 1 (
     echo WARNING: failed to download the LLM weights ^(~4.7 GB^) - run install.bat again.
 ) else (
-    echo Built-in LLM is ready: the "Ask LLM" button uses it ^(starts on first use, unloads from VRAM when idle^).
+    echo Built-in LLM is ready: Smart Emotion and the "Ask LLM" button can use it ^(starts on first use, unloads from VRAM when idle^).
 )
 
 :llm_done
@@ -730,6 +740,7 @@ if not exist "%~dp0.venv_voxcpm\Scripts\python.exe" (
 )
 if exist "%~dp0.venv_voxcpm\Scripts\python.exe" (
     set "VOX_PY=%~dp0.venv_voxcpm\Scripts\python.exe"
+if "%AUDIOBOOK_INSTALL_LLM_ONLY%"=="1" exit /b 0
     "!VOX_PY!" -m pip install wheel --quiet
     "!VOX_PY!" -c "from importlib.metadata import version; [version(p) for p in ('voxcpm','fastapi','uvicorn','soundfile')]" >nul 2>nul
     if errorlevel 1 "!VOX_PY!" -m pip install voxcpm fastapi uvicorn soundfile
@@ -786,6 +797,7 @@ if not exist "%CV_PY%" (
 )
 "%CV_PY%" -m pip install "f5-tts==1.2.0" --no-build-isolation --no-deps
 if errorlevel 1 exit /b 1
+
 "%CV_PY%" _app\tools\patch_f5_inference.py
 if errorlevel 1 exit /b 1
 "%CV_PY%" -c "import importlib.metadata as m; import torch, torchaudio; print('F5-TTS',m.version('f5-tts'),'| Torch',torch.__version__,'| Torchaudio',torchaudio.__version__,'| CUDA',torch.cuda.is_available())"
@@ -802,6 +814,132 @@ if not exist "!ORT_SOURCE!\onnxruntime\__init__.py" (
     exit /b 0
 )
 for %%D in (onnxruntime onnxruntime-1.30.0.dist-info onnxruntime-1.18.0.dist-info onnxruntime_gpu-1.20.1.dist-info onnxruntime_gpu-1.20.2.dist-info numpy numpy.libs numpy-2.4.6.dist-info numpy-1.26.4.dist-info) do if exist "!KOKORO_SITE!\%%D" rmdir /S /Q "!KOKORO_SITE!\%%D"
+:qwen_only
+rem Optional native Qwen3-TTS stack; never change Silero/ESpeech packages.
+if not exist "%~dp0.venv_qwen\Scripts\python.exe" py -3.11 -m venv "%~dp0.venv_qwen"
+if not exist "%~dp0.venv_qwen\Scripts\python.exe" exit /b 1
+set "QWEN_PY=%~dp0.venv_qwen\Scripts\python.exe"
+"%QWEN_PY%" -m pip install torch==2.7.0 torchaudio==2.7.0 --index-url https://download.pytorch.org/whl/cu128
+if errorlevel 1 exit /b 1
+"%QWEN_PY%" -m pip install qwen-tts==0.1.1 transformers==4.57.3 accelerate==1.12.0 fastapi uvicorn soundfile
+if errorlevel 1 exit /b 1
+"%QWEN_PY%" _app\tools\install_qwen_models.py
+if errorlevel 1 exit /b 1
+echo Qwen3-TTS ready. Select local Qwen in the GUI; no Pinokio is required.
+exit /b 0
+
+:libra_only
+rem Reuse the installed CUDA runtime when available; otherwise create a small
+rem CPU/ONNX environment. Never upgrade dependencies in the CUDA TTS runtime.
+set "LIBRA_RUNTIME=onnx"
+set "LIBRA_PY=%~dp0.venv_libra\Scripts\python.exe"
+if exist "%~dp0.venv_cosyvoice\Scripts\python.exe" (
+    "%~dp0.venv_cosyvoice\Scripts\python.exe" -c "import torch, numpy, tokenizers, soundfile, huggingface_hub, fastapi, uvicorn; raise SystemExit(0 if torch.cuda.is_available() else 1)" >nul 2>nul
+    if not errorlevel 1 (
+        set "LIBRA_RUNTIME=cuda"
+        set "LIBRA_PY=%~dp0.venv_cosyvoice\Scripts\python.exe"
+    )
+)
+if /i "!LIBRA_RUNTIME!"=="cuda" (
+    "%LIBRA_PY%" -m pip install --no-deps "libra-tts[cuda,onnx] @ git+https://github.com/ekambrar100/Libra-TTS.git@2642632179db91866041ba1a90d0988705217a09"
+    if errorlevel 1 exit /b 1
+) else (
+    if not exist "%LIBRA_PY%" py -3.11 -m venv "%~dp0.venv_libra"
+    if not exist "%LIBRA_PY%" exit /b 1
+    "%LIBRA_PY%" -m pip install "libra-tts[onnx] @ git+https://github.com/ekambrar100/Libra-TTS.git@2642632179db91866041ba1a90d0988705217a09" fastapi uvicorn
+    if errorlevel 1 exit /b 1
+)
+"%LIBRA_PY%" _app\tools\install_libra_models.py !LIBRA_RUNTIME!
+if errorlevel 1 exit /b 1
+if not exist "%~dp0libra_models" exit /b 1
+>"%~dp0libra_models\.runtime" echo !LIBRA_RUNTIME!
+if /i "!LIBRA_RUNTIME!"=="cuda" (
+    "%LIBRA_PY%" -c "import torch, libra_tts; print('Libra-TTS ready | Torch',torch.__version__,'| CUDA',torch.cuda.is_available())"
+) else (
+    "%LIBRA_PY%" -c "import onnxruntime, libra_tts; print('Libra-TTS ready | backend=onnx; CPU')"
+)
+if errorlevel 1 exit /b 1
+echo Libra-TTS is ready. Select the separate Libra-TTS mode in the GUI.
+exit /b 0
+
+:supertonic_only
+rem Supertonic is ONNX-based. Reuse Kokoro's isolated Python 3.11 runtime
+rem when available; otherwise provision an isolated runtime with CUDA EP when
+rem the existing TTS environment confirms an NVIDIA GPU.
+set "SUP_PY="
+set "SUP_BACKEND=cpu"
+if exist "%~dp0.venv_kokoro\Scripts\python.exe" (
+    "%~dp0.venv_kokoro\Scripts\python.exe" -c "import numpy, soundfile, huggingface_hub, fastapi, uvicorn, onnxruntime; from importlib.metadata import version; version('onnxruntime-gpu')" >nul 2>nul
+    if not errorlevel 1 (
+        set "SUP_PY=%~dp0.venv_kokoro\Scripts\python.exe"
+        if exist "%~dp0.venv_cosyvoice\Scripts\python.exe" (
+            "%~dp0.venv_cosyvoice\Scripts\python.exe" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" >nul 2>nul
+            if not errorlevel 1 set "SUP_BACKEND=cuda"
+        ) else if exist "%~dp0.venv\Scripts\python.exe" (
+            "%~dp0.venv\Scripts\python.exe" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" >nul 2>nul
+            if not errorlevel 1 set "SUP_BACKEND=cuda"
+        )
+    )
+)
+if not defined SUP_PY (
+    set "SUP_PY=%~dp0.venv_supertonic\Scripts\python.exe"
+    if not exist "!SUP_PY!" py -3.11 -m venv "%~dp0.venv_supertonic"
+    if not exist "!SUP_PY!" exit /b 1
+    set "SUP_GPU=0"
+    if exist "%~dp0.venv_cosyvoice\Scripts\python.exe" (
+        "%~dp0.venv_cosyvoice\Scripts\python.exe" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" >nul 2>nul
+        if not errorlevel 1 set "SUP_GPU=1"
+    ) else if exist "%~dp0.venv\Scripts\python.exe" (
+        "%~dp0.venv\Scripts\python.exe" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" >nul 2>nul
+        if not errorlevel 1 set "SUP_GPU=1"
+    )
+    if "!SUP_GPU!"=="1" (
+        set "SUP_BACKEND=cuda"
+        "!SUP_PY!" -m pip install "numpy==1.26.4" soundfile huggingface_hub fastapi uvicorn "onnxruntime-gpu==1.20.2"
+        if errorlevel 1 exit /b 1
+        "!SUP_PY!" -c "import onnxruntime as ort; raise SystemExit(0 if 'CUDAExecutionProvider' in ort.get_available_providers() else 1)"
+        if errorlevel 1 (
+            echo ERROR: CUDA ONNX Runtime is unavailable in .venv_supertonic. Supertonic install stopped rather than silently using CPU.
+            exit /b 1
+        )
+    ) else (
+        "!SUP_PY!" -m pip install "numpy==1.26.4" soundfile huggingface_hub fastapi uvicorn "onnxruntime==1.20.2"
+        if errorlevel 1 exit /b 1
+    )
+)
+"%SUP_PY%" -m pip install --no-deps "supertonic==1.3.1"
+if errorlevel 1 exit /b 1
+"%SUP_PY%" _app\tools\install_supertonic3_models.py
+if errorlevel 1 exit /b 1
+if not exist "%~dp0supertonic3_models" exit /b 1
+if "%SUP_PY%"=="%~dp0.venv_kokoro\Scripts\python.exe" (
+    >"%~dp0supertonic3_models\.runtime" echo kokoro,!SUP_BACKEND!
+) else (
+    >"%~dp0supertonic3_models\.runtime" echo dedicated,!SUP_BACKEND!
+)
+"%SUP_PY%" -c "import onnxruntime as ort, supertonic; print('Supertonic', supertonic.__version__, '| ONNX providers', ort.get_available_providers())"
+if errorlevel 1 exit /b 1
+echo Supertonic 3 is ready. Select the separate Supertonic 3 mode in the GUI.
+exit /b 0
+
+:voxcpm_shtorm_only
+rem Download the pinned Russian stress-controlled VoxCPM2 checkpoint into
+rem its own local model directory. Keep the base VoxCPM2 cache untouched.
+set "VOX_PY=%~dp0.venv_voxcpm\Scripts\python.exe"
+if not exist "%VOX_PY%" (
+    echo VoxCPM2 runtime is missing. Run install.bat first.
+    exit /b 1
+)
+"%VOX_PY%" -c "import voxcpm, huggingface_hub"
+if errorlevel 1 (
+    echo VoxCPM2 runtime is incomplete. Run install.bat first.
+    exit /b 1
+)
+"%VOX_PY%" _app\tools\install_voxcpm_shtorm.py
+if errorlevel 1 exit /b 1
+echo Shtorm-VoxCPM2-RU is ready. Select the separate Shtorm VoxCPM2-RU mode in the GUI.
+exit /b 0
+
 echo Restoring Kokoro's cached Python 3.11 CPU runtime from !ORT_SOURCE!.
 rem Exclude generated bytecode and optional ORT tooling; Kokoro needs core runtime only.
 if exist "!ORT_SOURCE!\onnxruntime" robocopy "!ORT_SOURCE!\onnxruntime" "!KOKORO_SITE!\onnxruntime" /MIR /COPY:DAT /R:1 /W:1 /NFL /NDL /NJH /NJS /NP /XF *.pyc /XD __pycache__ tests tools quantization transformers training

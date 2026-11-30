@@ -1,7 +1,7 @@
 import os
 import tkinter as tk
 from pathlib import Path
-from tkinter import ttk
+from tkinter import ttk, filedialog
 
 from fb2_reader import (
     ATTRIBUTION_PROVIDERS,
@@ -13,12 +13,18 @@ from fb2_reader import (
     QWEN_TTS_VOICES,
     QWEN_TTS_DEFAULT_VOICE,
     QWEN_TTS_LOCAL_DEFAULT_URL,
+    QWEN_TTS_LOCAL_INSTRUCT,
+    QWEN_TTS_LOCAL_INSTRUCT_VARIANT_2,
+    LIBRA_TTS_STYLE_LABELS,
+    SUPERTONIC3_DEFAULT_VOICE,
 )
 from silero_config import DEFAULT_SILERO_MODEL, SILERO_MODELS
 
 from gui_shared import (
     COSYVOICE_DEFAULT_ENGINE,
     COSYVOICE_ENGINE_LABELS,
+    VOXCPM_MODEL_BASE,
+    VOXCPM_MODEL_LABELS,
     LOG_FILE_PATH,
     add_context_menu,
 )
@@ -358,6 +364,9 @@ class UIBuilderMixin:
 
         self.cosyvoice_rest_url_var = tk.StringVar(value=COSYVOICE_DEFAULT_REST_URL)
         self.cosyvoice_engine_var = tk.StringVar(value=COSYVOICE_ENGINE_LABELS[COSYVOICE_DEFAULT_ENGINE])
+        self.voxcpm_model_var = tk.StringVar(value=VOXCPM_MODEL_BASE)
+        self.voxcpm_reference_audio_var = tk.StringVar(value="")
+        self.voxcpm_reference_text_var = tk.StringVar(value="")
         row += 1
         self.cosyvoice_tab_hint = ttk.Label(
             settings,
@@ -582,6 +591,17 @@ class UIBuilderMixin:
             state="readonly", width=28,
         )
         self.yandex_voice_combo.grid(row=yrow, column=1, columnspan=2, sticky="ew", pady=3)
+        yrow += 1
+        ttk.Label(yandex_frame, text="Голос LiveTTS:").grid(row=yrow, column=0, sticky="w", pady=3)
+        self.yandex_livetts_voice_var = tk.StringVar(value="irina — Ирина")
+        self.yandex_livetts_voice_combo = ttk.Combobox(
+            yandex_frame, textvariable=self.yandex_livetts_voice_var,
+            values=["sofia — Софья", "vera — Вера", "vasily — Василий", "sergey — Сергей", "denis — Денис", "irina — Ирина"],
+            state="readonly", width=28,
+        )
+        self.yandex_livetts_voice_combo.grid(row=yrow, column=1, columnspan=2, sticky="ew", pady=3)
+        self.yandex_livetts_voice_combo.current(5)
+        self.yandex_livetts_voice_combo.bind("<<ComboboxSelected>>", self._update_livetts_role_options)
 
         yrow += 1
         ttk.Label(yandex_frame, text="Скорость речи:").grid(row=yrow, column=0, sticky="w", pady=3)
@@ -589,6 +609,23 @@ class UIBuilderMixin:
         ttk.Spinbox(
             yandex_frame, from_=0.1, to=3.0, increment=0.1, textvariable=self.yandex_speed_var, width=8
         ).grid(row=yrow, column=1, sticky="w", pady=3)
+        self.yandex_livetts_speed_var = tk.DoubleVar(value=1.0)
+        self.yandex_livetts_speed_spin = ttk.Spinbox(
+            yandex_frame, from_=0.9, to=1.2, increment=0.1,
+            textvariable=self.yandex_livetts_speed_var, width=8,
+        )
+        self.yandex_livetts_speed_spin.grid(row=yrow, column=2, sticky="w", pady=3)
+
+        yrow += 1
+        ttk.Label(yandex_frame, text="Амплуа LiveTTS:").grid(row=yrow, column=0, sticky="w", pady=3)
+        self.yandex_livetts_role_var = tk.StringVar(value="(по умолчанию)")
+        self.yandex_livetts_role_combo = ttk.Combobox(
+            yandex_frame, textvariable=self.yandex_livetts_role_var,
+            values=["(по умолчанию)", "neutral", "support", "sales", "formal", "casual", "narrator"],
+            state="readonly", width=14,
+        )
+        self.yandex_livetts_role_combo.grid(row=yrow, column=1, sticky="w", pady=3)
+        self._update_livetts_role_options()
 
         yrow += 1
         ttk.Label(yandex_frame, text="Эмоция (ermil/jane):").grid(row=yrow, column=0, sticky="w", pady=3)
@@ -732,24 +769,131 @@ class UIBuilderMixin:
         self.qwen_local_auto_stop_check.grid(row=qrow, column=0, columnspan=3, sticky="w", pady=3)
 
         qrow += 1
+        ttk.Label(qwen_frame, text="Подача (локальный 1.7B):").grid(row=qrow, column=0, sticky="w", pady=3)
+        self.qwen_local_instruct_var = tk.StringVar(value=QWEN_TTS_LOCAL_INSTRUCT_VARIANT_2)
+        self.qwen_local_instruct_entry = add_context_menu(
+            ttk.Entry(qwen_frame, textvariable=self.qwen_local_instruct_var)
+        )
+        self.qwen_local_instruct_entry.grid(row=qrow, column=1, columnspan=2, sticky="ew", pady=3)
+        ttk.Button(qwen_frame, text="Спокойная подача", command=lambda: self.qwen_local_instruct_var.set(QWEN_TTS_LOCAL_INSTRUCT)).grid(row=qrow + 1, column=1, sticky="w", pady=2)
+        ttk.Button(qwen_frame, text="Вариант 2", command=lambda: self.qwen_local_instruct_var.set(QWEN_TTS_LOCAL_INSTRUCT_VARIANT_2)).grid(row=qrow + 1, column=2, sticky="w", pady=2)
+        qrow += 1
+        ttk.Label(qwen_frame, text="Seed (повторяемость):").grid(row=qrow, column=0, sticky="w", pady=3)
+        self.qwen_local_seed_var = tk.IntVar(value=42)
+        self.qwen_local_seed_spin = ttk.Spinbox(qwen_frame, from_=0, to=2147483647,
+            textvariable=self.qwen_local_seed_var, width=12)
+        self.qwen_local_seed_spin.grid(row=qrow, column=1, sticky="w", pady=3)
+        def use_builtin_qwen():
+            self.qwen_local_url_var.set(QWEN_TTS_LOCAL_DEFAULT_URL)
+            self.qwen_local_start_cmd_var.set('')
+        qrow += 1
+        self.qwen_local_builtin_btn = ttk.Button(qwen_frame,
+            text='Использовать встроенный сервис', command=use_builtin_qwen)
+        self.qwen_local_builtin_btn.grid(row=qrow, column=0, columnspan=3, sticky='w', pady=3)
+
+        qrow += 1
         ttk.Label(
             qwen_frame,
             text="Облачный режим (qwen_tts): платный сервис Alibaba DashScope — нужен\n"
                  "интернет и ключ (переменная DASHSCOPE_API_KEY или поле выше).\n"
                  "Локальный режим (qwen_tts_local): модель считается на вашей видеокарте,\n"
-                 "бесплатно и без карты — но сервер (Gradio-демо Qwen3-TTS, например через\n"
-                 "Pinokio) нужно поставить один раз отдельно. Укажите выше путь к .bat/.exe,\n"
-                 "который его запускает, — тогда программа сама поднимет и погасит сервер\n"
-                 "при озвучке; если оставить поле пустым, сервер нужно будет запускать\n"
-                 "вручную самому и держать включённым. Обе интеграции написаны по\n"
-                 "документации и не проверены вживую — если при озвучке возникнет ошибка,\n"
-                 "пришлите её текст целиком, поправим.\n"
+                 "бесплатно и без карты. Установка: install.bat qwen. При пустой команде\n"
+                 "автозапуска программа запускает встроенный сервис автоматически.\n"
+                 "Можно также указать внешний Gradio-сервер. Подача задаётся текстовой\n"
+                 "инструкцией; seed фиксирует случайность, но не задаёт эмоцию.\n"
                  "Разные голоса для диалогов — в блоке «Разные голоса для диалогов» выше.",
             foreground="#555", justify="left",
         ).grid(row=qrow, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
         qwen_frame.columnconfigure(1, weight=1)
         self._qwen_frame = qwen_frame
+
+        # --- Libra-TTS local voice controls ---
+        libra_frame = ttk.LabelFrame(right_scroll, text="Libra-TTS (локальная модель)", padding=10)
+        libra_frame.pack(fill="x", pady=(8, 0))
+        lrow = 0
+        ttk.Label(libra_frame, text="Стиль чтения:").grid(row=lrow, column=0, sticky="w", pady=3)
+        self.libra_style_var = tk.StringVar(value=LIBRA_TTS_STYLE_LABELS["warm"])
+        self.libra_style_combo = ttk.Combobox(
+            libra_frame, textvariable=self.libra_style_var, state="disabled",
+            values=list(LIBRA_TTS_STYLE_LABELS.values()), width=24,
+        )
+        self.libra_style_combo.grid(row=lrow, column=1, sticky="ew", pady=3)
+        self._libra_style_keys = list(LIBRA_TTS_STYLE_LABELS.keys())
+        self.libra_voice_var = tk.StringVar(value="nina")
+        lrow += 1
+        ttk.Label(libra_frame, text="Темп:").grid(row=lrow, column=0, sticky="w", pady=3)
+        self.libra_pace_var = tk.StringVar(value="Обычный")
+        self.libra_pace_combo = ttk.Combobox(
+            libra_frame, textvariable=self.libra_pace_var, state="disabled",
+            values=["Обычный", "Медленный", "Быстрый"], width=24,
+        )
+        self.libra_pace_combo.grid(row=lrow, column=1, sticky="ew", pady=3)
+        self.libra_seed_var = tk.IntVar(value=0)
+        ttk.Label(libra_frame, text="Seed:").grid(row=lrow + 1, column=0, sticky="w", pady=3)
+        self.libra_seed_spin = ttk.Spinbox(
+            libra_frame, from_=0, to=2147483647, textvariable=self.libra_seed_var,
+            width=12, state="disabled",
+        )
+        self.libra_seed_spin.grid(row=lrow + 1, column=1, sticky="w", pady=3)
+        ttk.Label(
+            libra_frame,
+            text="Libra читает длинный текст по предложениям и работает на CUDA при наличии GPU. "
+                 "Словарные ударения передаются Unicode-знаком после гласной; качество нужно оценивать на слух. "
+                 "Установка модели (~1 ГБ): install.bat libra.",
+            foreground="#555", justify="left", wraplength=360,
+        ).grid(row=lrow + 2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        libra_frame.columnconfigure(1, weight=1)
+        self._libra_frame = libra_frame
+        self._libra_frame.pack_forget()
+
+        # --- Supertonic 3 local voice controls ---
+        supertonic3_frame = ttk.LabelFrame(right_scroll, text="Supertonic 3 (локальная модель)", padding=10)
+        supertonic3_frame.pack(fill="x", pady=(8, 0))
+        srow = 0
+        self.supertonic3_voice_var = tk.StringVar(value=SUPERTONIC3_DEFAULT_VOICE)
+        ttk.Label(supertonic3_frame, text="Скорость речи:").grid(row=srow, column=0, sticky="w", pady=3)
+        self.supertonic3_speed_var = tk.DoubleVar(value=1.05)
+        self.supertonic3_speed_spin = ttk.Spinbox(
+            supertonic3_frame, from_=0.7, to=2.0, increment=0.05,
+            textvariable=self.supertonic3_speed_var, width=10, state="disabled",
+        )
+        self.supertonic3_speed_spin.grid(row=srow, column=1, sticky="w", pady=3)
+        srow += 1
+        ttk.Label(supertonic3_frame, text="Качество / шаги:").grid(row=srow, column=0, sticky="w", pady=3)
+        self.supertonic3_steps_var = tk.IntVar(value=8)
+        self.supertonic3_steps_spin = ttk.Spinbox(
+            supertonic3_frame, from_=5, to=12, increment=1,
+            textvariable=self.supertonic3_steps_var, width=10, state="disabled",
+        )
+        self.supertonic3_steps_spin.grid(row=srow, column=1, sticky="w", pady=3)
+        ttk.Label(
+            supertonic3_frame,
+            text="Русский поддерживается. Длинный текст разбивается на короткие фрагменты. "
+                 "Словарь и Silero-stress передаются через Unicode-знаки ударения. "
+                 "Установка: install.bat supertonic.",
+            foreground="#555", justify="left", wraplength=360,
+        ).grid(row=srow + 1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        supertonic3_frame.columnconfigure(1, weight=1)
+        self._supertonic3_frame = supertonic3_frame
+        self._supertonic3_frame.pack_forget()
+
+        # Shtorm standalone voice conditioning: the same recording is used for every chunk.
+        shtorm_ref = ttk.LabelFrame(right_scroll, text="Голос Shtorm VoxCPM2", padding=10)
+        self.voxcpm_reference_audio_entry = ttk.Entry(shtorm_ref, textvariable=self.voxcpm_reference_audio_var, state="disabled")
+        self.voxcpm_reference_audio_entry.grid(row=0, column=0, sticky="ew", pady=3)
+        self.voxcpm_reference_browse = ttk.Button(shtorm_ref, text="Обзор…", state="disabled",
+            command=lambda: self.voxcpm_reference_audio_var.set(filedialog.askopenfilename(
+                title="Выберите образец голоса", filetypes=[("WAV audio", "*.wav"), ("Audio", "*.wav *.flac *.mp3")]) or self.voxcpm_reference_audio_var.get()))
+        self.voxcpm_reference_browse.grid(row=0, column=1, padx=(6, 0), pady=3)
+        ttk.Label(shtorm_ref, text="Точная расшифровка образца (для более стабильного голоса):").grid(row=1, column=0, columnspan=2, sticky="w", pady=(5, 2))
+        self.voxcpm_reference_text_entry = ttk.Entry(shtorm_ref, textvariable=self.voxcpm_reference_text_var, state="disabled")
+        self.voxcpm_reference_text_entry.grid(row=2, column=0, columnspan=2, sticky="ew", pady=3)
+        ttk.Label(shtorm_ref, text="Чистый образец речи 5–15 секунд; один и тот же профиль применяется ко всем фрагментам.",
+                  foreground="#555", wraplength=360, justify="left").grid(row=3, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        shtorm_ref.columnconfigure(0, weight=1)
+        self._shtorm_reference_frame = shtorm_ref
+        self._shtorm_reference_frame.pack_forget()
 
         # --- интонация: паузы по знакам препинания, ударения, усиление ---
         intonation = self._intonation_frame = ttk.LabelFrame(
@@ -758,7 +902,8 @@ class UIBuilderMixin:
         intonation.pack(fill="x", pady=(8, 0))
 
         irow = 0
-        ttk.Label(intonation, text="Пауза на запятых/тире, мс:").grid(row=irow, column=0, sticky="w", pady=3)
+        self.comma_break_label = ttk.Label(intonation, text="Пауза на запятых/тире, мс:")
+        self.comma_break_label.grid(row=irow, column=0, sticky="w", pady=3)
         self.comma_break_var = tk.IntVar(value=180)
         self.comma_break_spin = ttk.Spinbox(intonation, from_=0, to=1000, increment=10, textvariable=self.comma_break_var, width=8)
         self.comma_break_spin.grid(
@@ -766,7 +911,8 @@ class UIBuilderMixin:
         )
 
         irow += 1
-        ttk.Label(intonation, text="Пауза между предложениями, мс:").grid(row=irow, column=0, sticky="w", pady=3)
+        self.sentence_break_label = ttk.Label(intonation, text="Пауза между предложениями, мс:")
+        self.sentence_break_label.grid(row=irow, column=0, sticky="w", pady=3)
         self.sentence_break_var = tk.IntVar(value=320)
         self.sentence_break_spin = ttk.Spinbox(intonation, from_=0, to=2000, increment=10, textvariable=self.sentence_break_var, width=8)
         self.sentence_break_spin.grid(
@@ -774,7 +920,8 @@ class UIBuilderMixin:
         )
 
         irow += 1
-        ttk.Label(intonation, text="Пауза между абзацами, мс:").grid(row=irow, column=0, sticky="w", pady=3)
+        self.paragraph_break_label = ttk.Label(intonation, text="Пауза между абзацами, мс:")
+        self.paragraph_break_label.grid(row=irow, column=0, sticky="w", pady=3)
         self.paragraph_break_var = tk.IntVar(value=550)
         self.paragraph_break_spin = ttk.Spinbox(intonation, from_=0, to=3000, increment=10, textvariable=self.paragraph_break_var, width=8)
         self.paragraph_break_spin.grid(
@@ -862,9 +1009,8 @@ class UIBuilderMixin:
         irow += 1
         self.stress_engine_hint = ttk.Label(
             intonation,
-            text="Для Silero v5.6: словарь применяется первым, остальные ударения определяет сама модель. "
-                 "Для старых моделей режим silero использует внешний silero-stress и грамматический шлюз. "
-                 "Словарь удобно править на вкладке «Словарь ударений»",
+            text="Словарь имён и терминов сохраняется; остальные ударения Silero определяет сама. "
+                 "Режим «Словарь + silero-stress» дополнительно размечает слова на стороне клиента.",
             foreground="gray", justify="left", wraplength=560,
         )
         self.stress_engine_hint.grid(row=irow, column=0, columnspan=2, sticky="w", pady=(0, 3))
@@ -944,13 +1090,14 @@ class UIBuilderMixin:
         self.smart_emotion_check.grid(row=irow, column=0, columnspan=2, sticky="w", pady=3)
 
         irow += 1
-        ttk.Label(
+        self.smart_emotion_description = ttk.Label(
             intonation,
             text="Абзац озвучивается с подстройкой громкости/высоты голоса (SSML <prosody>)\n"
                  "под его эмоцию — радость, грусть, страх, злость, спокойствие, нейтрально.\n"
                  "Работает на встроенной локальной модели (ставит install.bat), ключ не нужен.",
             foreground="gray", justify="left",
-        ).grid(row=irow, column=0, columnspan=2, sticky="w", pady=(0, 3))
+        )
+        self.smart_emotion_description.grid(row=irow, column=0, columnspan=2, sticky="w", pady=(0, 3))
 
         intonation.columnconfigure(1, weight=1)
 
@@ -1005,26 +1152,35 @@ class UIBuilderMixin:
         self.cosyvoice_engine_combo.pack(side="left", padx=(6, 0))
         self.cosyvoice_engine_combo.bind("<<ComboboxSelected>>", self._on_cosyvoice_engine_changed)
         ttk.Label(
+        model_row = ttk.Frame(pad)
+        model_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(model_row, text="Модель VoxCPM:").pack(side="left")
+        self.voxcpm_model_combo = ttk.Combobox(
+            model_row, textvariable=self.voxcpm_model_var, state="disabled", width=40,
+            values=list(VOXCPM_MODEL_LABELS.values()),
+        )
+        self.voxcpm_model_combo.pack(side="left", padx=(6, 0))
+        self._voxcpm_model_label_to_id = {label: model_id for model_id, label in VOXCPM_MODEL_LABELS.items()}
+        self.voxcpm_model_combo.current(0)
+        self.voxcpm_model_combo.bind("<<ComboboxSelected>>", self._on_voxcpm_model_changed)
+        self.voxcpm_model_hint = ttk.Label(
             pad,
-            text="ESpeech RL-V2 — рекомендуется: тоже F5-TTS-архитектура, но менее шумный "
-                 "результат, чем у XTTS-v2 (по независимым сравнениям), и поддерживает "
-                 "клонирование (новее версии SFT-95K, которая использовалась раньше). "
-                 "Расстановку ударений не использует — несмотря на документацию, "
-                 "чекпоинт на практике произносит символ \"+\" как слово \"плюс\" вместо того, "
-                 "чтобы ставить ударение. F5-TTS-Russian winter — более свежий "
-                 "чекпоинт F5-TTS для русского с полной разметкой ударений (в отличие от "
-                 "обычного F5-TTS-Russian ниже). F5-TTS-Russian — тоже неплохо, но без "
-                 "ударений и обучена на меньшем датасете. XTTS-v2 — запасной вариант "
-                 "(мультиязычная, заметно более шумное аудио). CosyVoice 3 — "
-                 "экспериментальный, официально поддерживает русский, но независимых "
-                 "отзывов о качестве на русском пока нет; ставится отдельной секцией "
-                 "install.bat в своё окружение .venv_cosyvoice3 (несовместимо со всем "
-                 "остальным по версиям зависимостей). Голоса, которые вы уже добавили, "
-                 "работают со всеми движками без повторного добавления — переклонировать "
-                 "не нужно. Смена движка перезапускает сервис CosyVoice (может занять "
-                 "время на загрузку модели — у ESpeech и F5-TTS-Russian winter чекпоинты "
-                 "больше, ~1.3–2.7 ГБ при первой загрузке; у CosyVoice3 ещё и веса "
-                 "модели, ~1-2 ГБ, при первом запуске).",
+            text="Shtorm читает маркеры ударений; по умолчанию перед ним работают книжный словарь и silero-stress. Веса один раз скачиваются через install.bat voxcpm-shtorm (~4,6 ГБ).",
+            foreground="#555", wraplength=680, justify="left",
+        )
+        self.voxcpm_model_hint.pack(anchor="w", pady=(0, 8))
+        # Shtorm-VoxCPM2-RU is exposed as its own TTS mode; it is not a
+        # model switch inside the existing VoxCPM2/CosyVoice modes.
+        model_row.pack_forget()
+        self.voxcpm_model_hint.pack_forget()
+            pad,
+            text="Эта вкладка управляет голосовыми профилями службы CosyVoice. "
+                 "Профили хранятся на службе и доступны её совместимым движкам без "
+                 "повторного добавления. Отдельные режимы, включая Shtorm VoxCPM2-RU, "
+                 "настраиваются на вкладке «Озвучка»; их параметры здесь не переключаются. "
+                 "Выбор движка перезапускает службу CosyVoice и может потребовать времени "
+                 "на загрузку модели. Для Shtorm используется постоянный WAV-образец "
+                 "голоса в его отдельном режиме.",
             wraplength=680, justify="left", foreground="#555",
         ).pack(anchor="w", pady=(0, 10))
 
@@ -1115,4 +1271,6 @@ class UIBuilderMixin:
     def _bind_events(self):
         self.mode_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_mode_changed(prewarm=True))
         self.model_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_model_changed())
+        self.voice_combo.bind("<<ComboboxSelected>>", self._on_libra_voice_selected, add="+")
+        self.voice_combo.bind("<<ComboboxSelected>>", self._on_supertonic3_voice_selected, add="+")
         self.protocol("WM_DELETE_WINDOW", self._on_close)

@@ -167,13 +167,17 @@ TTS_MODES = {
     # switch between ESpeech, F5, XTTS and the other compatible services.
     "cosyvoice": "ESpeech RL-V2 / CosyVoice (локально, GPU, клонирование голоса)",
     "voxcpm2": "VoxCPM2 (локально, GPU, клонирование голоса)",
+    "shtorm_voxcpm2": "Shtorm-VoxCPM2-RU (локально, GPU, ударения)",
     "f5_tts": "F5-TTS (локально, GPU, клонирование голоса)",
     "kokoro_ru": "Kokoro-RU (локально, быстро)",
     "piper": "Piper (локально, CPU, быстро, без клонирования)",
     "yandex": "Yandex SpeechKit (облако, платно, нужен API-ключ)",
+    "yandex_livetts": "Yandex LiveTTS (облако, отдельный режим API v3)",
     "genvoice": "GenVoice (облако, API, оплата в рублях)",
     "qwen_tts": "Qwen3-TTS (облако DashScope, платно, нужен API-ключ)",
     "qwen_tts_local": "Qwen3-TTS (локально, GPU, без интернета/карты)",
+    "libra_tts": "Libra-TTS (локально, GPU, 16 языков, отдельный голосовой профиль)",
+    "supertonic3": "Supertonic 3 (локально, быстрый ONNX, 31 язык)",
     "online": "Google TTS (нужен интернет)",
     "offline": "Системный TTS (pyttsx3, без интернета)",
 }
@@ -2259,6 +2263,62 @@ def _select_chapters(chapters, start: int = 1, chapter_indices=None, char_ranges
 
 YANDEX_TTS_URL = "https://tts.api.cloud.yandex.net/speech/v1/tts:synthesize"
 YANDEX_MAX_CHARS = 4900  # лимит SpeechKit — 5000 символов на запрос, берём с запасом
+YANDEX_LIVETTS_URL = "https://tts.api.cloud.yandex.net/tts/v3/utteranceSynthesis"
+YANDEX_LIVETTS_VOICES = {"sofia": "Софья", "vera": "Вера", "vasily": "Василий", "sergey": "Сергей", "denis": "Денис", "irina": "Ирина"}
+YANDEX_LIVETTS_ROLES = {
+    "sofia": ("casual", "support"), "vera": ("casual", "support"),
+    "vasily": ("support", "sales"), "sergey": ("support", "sales"),
+    "denis": ("neutral", "casual", "formal", "sales"),
+    "irina": ("neutral", "formal", "support", "narrator", "sales"),
+}
+YANDEX_LIVETTS_MAX_CHARS = 220
+
+
+def synth_yandex_livetts_chunk(text, api_key, folder_id, voice, speed, role="", log_fn=None):
+    """One short LiveTTS API v3 request; its streaming JSON contains base64 audio chunks."""
+    import base64
+    import urllib.request
+    import urllib.error
+    if not api_key:
+        raise ValueError("Не указан API-ключ Yandex SpeechKit для LiveTTS.")
+    if len(text) > YANDEX_LIVETTS_MAX_CHARS:
+        raise ValueError(f"Фрагмент LiveTTS превышает лимит {YANDEX_LIVETTS_MAX_CHARS} символов.")
+    if not 0.9 <= float(speed) <= 1.2:
+        raise ValueError("Для Yandex LiveTTS скорость должна быть от 0.9 до 1.2.")
+    if voice not in YANDEX_LIVETTS_VOICES or (role and role not in YANDEX_LIVETTS_ROLES[voice]):
+        raise ValueError(f"Недопустимое сочетание голоса/амплуа LiveTTS: {voice}/{role}")
+    body = {"model": "livetts", "text": text,
+            "hints": [{"voice": voice}, {"speed": str(speed)}],
+            "outputAudioSpec": {"containerAudio": {"containerAudioType": "MP3"}},
+            "loudnessNormalizationType": "LUFS"}
+    if role:
+        body["hints"].append({"role": role})
+    headers = {"Authorization": f"Api-Key {api_key}", "Content-Type": "application/json"}
+    if folder_id:
+        headers["x-folder-id"] = folder_id
+    req = urllib.request.Request(YANDEX_LIVETTS_URL, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        if log_fn:
+            log_fn(f"Yandex LiveTTS HTTP {e.code}: {detail}")
+        raise RuntimeError(f"Yandex LiveTTS HTTP {e.code}: {detail[:500]}") from e
+    messages = []
+    try:
+        messages.append(json.loads(raw.decode("utf-8")))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        for line in raw.splitlines():
+            try:
+                messages.append(json.loads(line.decode("utf-8")))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+    audio = b"".join(base64.b64decode(m.get("audioChunk", {}).get("data", ""))
+                     for m in messages if m.get("audioChunk", {}).get("data"))
+    if not audio:
+        raise RuntimeError("Yandex LiveTTS вернул ответ без аудиоданных.")
+    return audio
 
 
 def synth_yandex_chunk(text: str, api_key: str, folder_id: str, voice: str, lang: str,
@@ -2383,7 +2443,9 @@ def run_yandex(chapters, outdir: Path, start: int, play: bool, api_key: str, fol
                voice: str = "alena", lang: str = "", speed: float = 1.0,
                emotion: str = "", on_progress=None, chapter_indices=None, char_ranges=None,
                dialogue_voices=None, attribution=None, should_stop=None, play_fn=None,
-               smart_emotion: bool = False, emotion_attribution=None):
+               smart_emotion: bool = False, emotion_attribution=None,
+               livetts: bool = False, livetts_role: str = "",
+               book_stress_overrides_path=None):
     """Озвучка через облачный Yandex SpeechKit. Требует интернет, ключ и
     Folder ID на каждый запуск, платный после пробного периода (см.
     README). Текст режется на куски по YANDEX_MAX_CHARS (лимит SpeechKit —
@@ -2423,7 +2485,14 @@ def run_yandex(chapters, outdir: Path, start: int, play: bool, api_key: str, fol
     # lang=ru-RU), которая иначе приводит к неочевидной HTTP 400 —
     # используем правильный lang для голоса всегда, чтобы не наступать на
     # эти грабли.
-    correct_lang = yandex_lang_for_voice(voice)
+    if livetts:
+        if voice not in YANDEX_LIVETTS_VOICES:
+            raise ValueError(f"Неизвестный голос LiveTTS: {voice}")
+        if not 0.9 <= float(speed) <= 1.2:
+            raise ValueError("Для Yandex LiveTTS скорость должна быть от 0.9 до 1.2.")
+        emotion = ""
+        smart_emotion = False
+    correct_lang = "ru-RU" if livetts else yandex_lang_for_voice(voice)
     if lang and lang != correct_lang:
         print(f"Внимание: голосу {voice!r} нужен lang={correct_lang!r}, "
               f"а не {lang!r} — использую {correct_lang!r}, иначе Yandex "
@@ -2435,6 +2504,8 @@ def run_yandex(chapters, outdir: Path, start: int, play: bool, api_key: str, fol
                                   char_ranges=char_ranges)
     total = len(selection) or 1
     audio_format = "mp3"
+    max_chars = YANDEX_LIVETTS_MAX_CHARS if livetts else YANDEX_MAX_CHARS
+    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
 
     log_path = outdir / "yandex_client.log"
 
@@ -2457,6 +2528,7 @@ def run_yandex(chapters, outdir: Path, start: int, play: bool, api_key: str, fol
         fingerprint = _params_fingerprint(
             text, mode="yandex", voice=voice, lang=lang, speed=speed,
             emotion=emotion, format=audio_format, smart_emotion=smart_emotion,
+            stress_dict=stress_dict_digest(stress_dict, text),
             dialogue_voices=",".join(dialogue_voices) if dialogue_voices else "",
             attribution=(attribution.get("provider", ""), attribution.get("model", "")) if attribution else "",
         )
@@ -2521,8 +2593,11 @@ def run_yandex(chapters, outdir: Path, start: int, play: bool, api_key: str, fol
                     )
                     if seg_emotion and seg_emotion not in YANDEX_EMOTION_VOICES.get(g_voice, []):
                         seg_emotion = "neutral" if "neutral" in YANDEX_EMOTION_VOICES.get(g_voice, []) else ""
-                    for sub in (split_text(para, YANDEX_MAX_CHARS) if len(para) > YANDEX_MAX_CHARS else [para]):
-                        segments.append((sub, g_voice, seg_emotion))
+                    for sub in (split_text(para, max_chars) if len(para) > max_chars else [para]):
+                        segments.append((
+                            _book_stress_for_text_engine(sub, stress_dict, syntax="plus"),
+                            g_voice, seg_emotion,
+                        ))
             chunks_total = len(segments) or 1
             if on_progress:
                 on_progress(pos, total, 0, chunks_total)
@@ -2532,15 +2607,19 @@ def run_yandex(chapters, outdir: Path, start: int, play: bool, api_key: str, fol
             ):
                 if chunk.strip() and _text_has_speakable_content(chunk):
                     seg_lang = yandex_lang_for_voice(seg_voice)
-                    data = synth_yandex_chunk(
-                        chunk, api_key, folder_id, seg_voice, seg_lang, speed, seg_emotion, audio_format,
-                        log_fn=log,
-                    )
+                    data = (synth_yandex_livetts_chunk(chunk, api_key, folder_id, seg_voice, speed,
+                                                       role=livetts_role, log_fn=log) if livetts else
+                            synth_yandex_chunk(chunk, api_key, folder_id, seg_voice, seg_lang, speed,
+                                               seg_emotion, audio_format, log_fn=log))
                     chunk_bytes.append(data)
                 if on_progress:
                     on_progress(pos, total, chunk_no, chunks_total)
         else:
-            segments = _chunk_voice_groups(voice_groups, YANDEX_MAX_CHARS)
+            marked_groups = [
+                (g_voice, _book_stress_for_text_engine(g_text, stress_dict, syntax="plus"))
+                for g_voice, g_text in voice_groups
+            ]
+            segments = _chunk_voice_groups(marked_groups, max_chars)
             chunks_total = len(segments) or 1
             if on_progress:
                 on_progress(pos, total, 0, chunks_total)
@@ -2551,10 +2630,10 @@ def run_yandex(chapters, outdir: Path, start: int, play: bool, api_key: str, fol
             ):
                 if chunk.strip() and _text_has_speakable_content(chunk):
                     seg_lang = yandex_lang_for_voice(seg_voice)
-                    data = synth_yandex_chunk(
-                        chunk, api_key, folder_id, seg_voice, seg_lang, speed, emotion, audio_format,
-                        log_fn=log,
-                    )
+                    data = (synth_yandex_livetts_chunk(chunk, api_key, folder_id, seg_voice, speed,
+                                                       role=livetts_role, log_fn=log) if livetts else
+                            synth_yandex_chunk(chunk, api_key, folder_id, seg_voice, seg_lang, speed,
+                                               emotion, audio_format, log_fn=log))
                     chunk_bytes.append(data)
                 if on_progress:
                     on_progress(pos, total, chunk_no, chunks_total)
@@ -2816,7 +2895,8 @@ def synth_qwen_tts_chunk(text: str, api_key: str, voice: str, language: str = QW
 def run_qwen_tts(chapters, outdir: Path, start: int, play: bool, api_key: str,
                   voice: str = QWEN_TTS_DEFAULT_VOICE, language: str = QWEN_TTS_LANGUAGE,
                   on_progress=None, chapter_indices=None, char_ranges=None,
-                  dialogue_voices=None, attribution=None, should_stop=None, play_fn=None):
+                  dialogue_voices=None, attribution=None, should_stop=None, play_fn=None,
+                  book_stress_overrides_path=None):
     """Озвучка через облачный Qwen3-TTS (DashScope, модель qwen3-tts-flash).
     См. предупреждение у QWEN_TTS_VOICES/synth_qwen_tts_chunk — интеграция
     написана по документации и не проверена на живом аккаунте.
@@ -2833,6 +2913,7 @@ def run_qwen_tts(chapters, outdir: Path, start: int, play: bool, api_key: str,
     selection = _select_chapters(chapters, start=start, chapter_indices=chapter_indices,
                                   char_ranges=char_ranges)
     total = len(selection) or 1
+    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
 
     log_path = outdir / "qwen_tts_client.log"
 
@@ -2852,6 +2933,7 @@ def run_qwen_tts(chapters, outdir: Path, start: int, play: bool, api_key: str,
 
         fingerprint = _params_fingerprint(
             text, mode="qwen_tts", voice=voice, language=language,
+            stress_dict=stress_dict_digest(stress_dict, text),
             dialogue_voices=",".join(dialogue_voices) if dialogue_voices else "",
             attribution=(attribution.get("provider", ""), attribution.get("model", "")) if attribution else "",
         )
@@ -2877,6 +2959,7 @@ def run_qwen_tts(chapters, outdir: Path, start: int, play: bool, api_key: str,
 
         voice_groups = resolve_voice_groups(text, voice, dialogue_voices, outdir,
                                              attribution=attribution, log_fn=log)
+        voice_groups = [(v, _book_stress_for_text_engine(t, stress_dict)) for v, t in voice_groups]
         segments = _chunk_voice_groups(voice_groups, QWEN_TTS_MAX_CHARS)
         chunks_total = len(segments) or 1
         if on_progress:
@@ -2923,7 +3006,7 @@ def run_qwen_tts(chapters, outdir: Path, start: int, play: bool, api_key: str,
     print(f"\nГотово. Файлы сохранены в: {outdir.resolve()}")
 
 
-QWEN_TTS_LOCAL_DEFAULT_URL = "http://127.0.0.1:7860"
+QWEN_TTS_LOCAL_DEFAULT_URL = "http://127.0.0.1:5017"
 # Сигнатура подтверждена вживую по странице <сервер>/?view=api конкретной
 # инсталляции Qwen3-TTS-Pinokio (SUP3RMASSIVE/Qwen3-TTS-Pinokio) — вкладка
 # "Custom Voice" её демо использует функцию /generate_custom_voice с
@@ -2939,7 +3022,38 @@ QWEN_TTS_LOCAL_VOICES = {
     "Ono_anna": "Ono_anna (жен.)", "Ryan": "Ryan (муж.)", "Serena": "Serena (жен.)",
     "Sohee": "Sohee (жен.)", "Uncle_fu": "Uncle_fu (муж.)", "Vivian": "Vivian (жен.)",
 }
-QWEN_TTS_LOCAL_DEFAULT_VOICE = "Serena"
+
+LIBRA_TTS_DEFAULT_URL = "http://127.0.0.1:5018"
+LIBRA_TTS_DEFAULT_VOICE = "nina"
+LIBRA_TTS_VOICES = {
+    "nina": "Нина (женский, тёплый)", "sofia": "София (женский, мягкий)",
+    "aliya": "Алия (женский, насыщенный)", "maya": "Майя (женский, уютный)",
+    "omar": "Омар (мужской, низкий)", "jon": "Джон (мужской, ясный)",
+    "bob": "Боб (мужской, рассказчик)", "sam": "Сэм (мужской)",
+}
+LIBRA_TTS_STYLES = ("", "warm", "cheerful", "excited", "sad", "frightened",
+                    "calm", "serious", "wry", "tender", "whispering", "dramatic", "documentary")
+LIBRA_TTS_STYLE_LABELS = {
+    "": "По умолчанию", "warm": "Тёплый", "cheerful": "Весёлый", "excited": "Воодушевлённый",
+    "sad": "Грустный", "frightened": "Испуганный", "calm": "Спокойный", "serious": "Серьёзный",
+    "wry": "Ироничный", "tender": "Нежный", "whispering": "Шёпот", "dramatic": "Драматичный",
+    "documentary": "Документальный",
+}
+SUPERTONIC3_DEFAULT_URL = "http://127.0.0.1:5019"
+SUPERTONIC3_DEFAULT_VOICE = "F3"
+SUPERTONIC3_VOICES = {
+    "F1": "F1 — женский",
+    "F2": "F2 — женский",
+    "F3": "F3 — женский",
+    "F4": "F4 — женский",
+    "F5": "F5 — женский",
+    "M1": "M1 — мужской",
+    "M2": "M2 — мужской",
+    "M3": "M3 — мужской",
+    "M4": "M4 — мужской",
+    "M5": "M5 — мужской",
+}
+QWEN_TTS_LOCAL_DEFAULT_VOICE = "Ryan"
 QWEN_TTS_LOCAL_MODEL_SIZE = "1.7B"
 # seed=-1 (случайный) на каждый кусок текста — вот откуда "скачущие"
 # интонации и как будто немного другой голос от куска к куску: модель
@@ -2954,7 +3068,16 @@ QWEN_TTS_LOCAL_MAX_CHARS = 500
 # Пустая инструкция "instruct" оставляет модели полную свободу в выборе
 # интонации — отсюда "слишком эмоционально". Нейтральная инструкция по
 # умолчанию слегка сдерживает экспрессию; при желании отредактируйте.
-QWEN_TTS_LOCAL_INSTRUCT = "Спокойное, ровное повествование, без лишней экспрессии и театральности."
+QWEN_TTS_LOCAL_INSTRUCT = (
+    "Read the Russian text clearly in a calm, natural, restrained voice. "
+    "Use subtle prosody guided by punctuation and meaning. Keep a consistent voice. "
+    "Do not sigh, whisper, laugh, sing, add sound effects, or exaggerate emotion."
+)
+QWEN_TTS_LOCAL_INSTRUCT_VARIANT_2 = (
+    "Read in Russian in a warm, expressive but controlled audiobook style. "
+    "Use gentle emotional color and natural variation in intonation, following the meaning. "
+    "Keep the same vocal identity and avoid sighs, gasps, whispering, or theatrical effects."
+)
 
 
 def synth_qwen_tts_local_chunk(text: str, server_url: str, voice: str,
@@ -2968,6 +3091,25 @@ def synth_qwen_tts_local_chunk(text: str, server_url: str, voice: str,
     DashScope/облака/карты — модель считается на видеокарте пользователя).
     См. предупреждение у QWEN_TTS_LOCAL_API_NAME выше — сигнатура снята с
     живого сервера (Qwen3-TTS-Pinokio), но у другой сборки может отличаться."""
+    import urllib.request
+    # The built-in REST service and external Gradio servers share this client.
+    # Detect by the service identity, not just by whether a port is occupied.
+    health = None
+    try:
+        with urllib.request.urlopen(server_url.rstrip('/') + '/health', timeout=2) as r:
+            health = json.load(r)
+    except Exception:
+        pass
+    if isinstance(health, dict) and health.get('service') == 'qwen3_tts':
+        payload = json.dumps(dict(text=text, speaker=voice, language=language,
+            instruct=instruct, seed=seed)).encode('utf-8')
+        req = urllib.request.Request(server_url.rstrip('/') + '/synthesize',
+            data=payload, headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=1800) as r:
+            data = r.read()
+        if not data.startswith(b'RIFF') or len(data) <= 44:
+            raise RuntimeError('Локальный Qwen вернул пустой или неверный WAV.')
+        return data
     try:
         from gradio_client import Client
     except ImportError as e:
@@ -3018,7 +3160,9 @@ def synth_qwen_tts_local_chunk(text: str, server_url: str, voice: str,
 def run_qwen_tts_local(chapters, outdir: Path, start: int, play: bool, server_url: str,
                         voice: str = QWEN_TTS_LOCAL_DEFAULT_VOICE, language: str = QWEN_TTS_LANGUAGE,
                         on_progress=None, chapter_indices=None, char_ranges=None,
-                        dialogue_voices=None, attribution=None, should_stop=None, play_fn=None):
+                        dialogue_voices=None, attribution=None, should_stop=None, play_fn=None,
+                        instruct: str = QWEN_TTS_LOCAL_INSTRUCT, seed: int = QWEN_TTS_LOCAL_SEED,
+                        book_stress_overrides_path=None):
     """Озвучка через локальный Gradio-сервер Qwen3-TTS (без облака/карты —
     структура идентична run_qwen_tts, только вызов синтеза другой, см.
     synth_qwen_tts_local_chunk)."""
@@ -3028,6 +3172,7 @@ def run_qwen_tts_local(chapters, outdir: Path, start: int, play: bool, server_ur
     selection = _select_chapters(chapters, start=start, chapter_indices=chapter_indices,
                                   char_ranges=char_ranges)
     total = len(selection) or 1
+    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
 
     log_path = outdir / "qwen_tts_local_client.log"
 
@@ -3047,6 +3192,8 @@ def run_qwen_tts_local(chapters, outdir: Path, start: int, play: bool, server_ur
 
         fingerprint = _params_fingerprint(
             text, mode="qwen_tts_local", voice=voice, language=language,
+            stress_dict=stress_dict_digest(stress_dict, text),
+            instruct=instruct, seed=seed, model=QWEN_TTS_LOCAL_MODEL_SIZE,
             dialogue_voices=",".join(dialogue_voices) if dialogue_voices else "",
             attribution=(attribution.get("provider", ""), attribution.get("model", "")) if attribution else "",
         )
@@ -3069,6 +3216,7 @@ def run_qwen_tts_local(chapters, outdir: Path, start: int, play: bool, server_ur
 
         voice_groups = resolve_voice_groups(text, voice, dialogue_voices, outdir,
                                              attribution=attribution, log_fn=log)
+        voice_groups = [(v, _book_stress_for_text_engine(t, stress_dict)) for v, t in voice_groups]
         segments = _chunk_voice_groups(voice_groups, QWEN_TTS_LOCAL_MAX_CHARS)
         chunks_total = len(segments) or 1
         if on_progress:
@@ -3079,7 +3227,10 @@ def run_qwen_tts_local(chapters, outdir: Path, start: int, play: bool, server_ur
             tqdm(segments, desc=f"Гл.{idx}", unit="фрагм."), 1
         ):
             if chunk.strip() and _text_has_speakable_content(chunk):
-                data = synth_qwen_tts_local_chunk(chunk, server_url, seg_voice, language, log_fn=log)
+                if should_stop and should_stop():
+                    return
+                data = synth_qwen_tts_local_chunk(chunk, server_url, seg_voice, language,
+                    instruct=instruct, seed=seed, log_fn=log)
                 chunk_bytes.append(data)
             if on_progress:
                 on_progress(pos, total, chunk_no, chunks_total)
@@ -3093,18 +3244,21 @@ def run_qwen_tts_local(chapters, outdir: Path, start: int, play: bool, server_ur
         if len(chunk_bytes) == 1:
             out_path.write_bytes(chunk_bytes[0])
         else:
-            try:
-                from pydub import AudioSegment
-                import io as _io
-                combined = AudioSegment.empty()
+            import io as _io
+            import wave
+            with wave.open(str(out_path), 'wb') as combined:
+                params = None
                 for data in chunk_bytes:
-                    combined += AudioSegment.from_file(_io.BytesIO(data), format=audio_format)
-                combined.export(str(out_path), format=audio_format)
-            except ImportError:
-                for i, data in enumerate(chunk_bytes):
-                    part_path = out_path.with_name(f"{out_path.stem}_part{i + 1}.{audio_format}")
-                    part_path.write_bytes(data)
-                print("  (pydub не установлен — глава сохранена частями *_partN)")
+                    with wave.open(_io.BytesIO(data), 'rb') as part:
+                        current = (part.getnchannels(), part.getsampwidth(), part.getframerate())
+                        if params is None:
+                            params = current
+                            combined.setnchannels(params[0])
+                            combined.setsampwidth(params[1])
+                            combined.setframerate(params[2])
+                        if current != params:
+                            raise RuntimeError('Qwen: формат WAV изменился между фрагментами.')
+                        combined.writeframes(part.readframes(part.getnframes()))
 
         _save_fingerprint(out_path, fingerprint)
 
@@ -3117,7 +3271,7 @@ def run_qwen_tts_local(chapters, outdir: Path, start: int, play: bool, server_ur
 
 def run_online(chapters, outdir: Path, play: bool, start: int, voice_lang: str, on_progress=None,
                chapter_indices=None, char_ranges=None, dialogue_voices=None, should_stop=None,
-               play_fn=None):
+               play_fn=None, book_stress_overrides_path=None):
     """voice_lang — язык для gTTS (Google Translate TTS). dialogue_voices
     здесь принимается только для единообразия сигнатуры с другими
     режимами — у gTTS нет отдельных русских голосов (только один голос на
@@ -3138,7 +3292,10 @@ def run_online(chapters, outdir: Path, play: bool, start: int, voice_lang: str, 
             break
         fname = f"{idx:03d}_{sanitize_filename(title)}.mp3"
         out_path = outdir / fname
-        fingerprint = _params_fingerprint(text, mode="online", lang=voice_lang)
+        fingerprint = _params_fingerprint(
+            text, mode="online", lang=voice_lang,
+            stress_dict=stress_dict_digest(stress_dict, text),
+        )
         if _is_already_done(out_path, fingerprint):
             print(f"[{idx}/{len(chapters)}] Пропускаю (уже озвучено): {title} -> {fname}")
             if play:
@@ -3150,7 +3307,8 @@ def run_online(chapters, outdir: Path, play: bool, start: int, voice_lang: str, 
         print(f"[{idx}/{len(chapters)}] Озвучиваю: {title} -> {fname}")
         if on_progress:
             on_progress(pos, total, 0, 1)
-        synth_online(text, out_path, lang=voice_lang, desc=f"Гл.{idx}")
+        marked_text = _book_stress_for_text_engine(text, stress_dict)
+        synth_online(marked_text, out_path, lang=voice_lang, desc=f"Гл.{idx}")
         _save_fingerprint(out_path, fingerprint)
         if on_progress:
             on_progress(pos, total, 1, 1)
@@ -3363,6 +3521,7 @@ def _load_not_ambiguous_stress_words(path: "Path | str | None" = None) -> set:
     try:
         return {line.strip().lower() for line in p.read_text(encoding="utf-8").splitlines()
                 if line.strip()}
+    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
     except Exception:
         return set()
 
@@ -4138,11 +4297,30 @@ _LATIN_LETTERS = dict(zip("abcdefghijklmnopqrstuvwxyz",
                           ["а", "б", "к", "д", "е", "ф", "г", "х", "и", "дж", "к", "л", "м", "н", "о", "п", "к", "р",
                            "с", "т", "а", "в", "в", "кс", "и", "з"]))
 
+        replacement = _validated_stress_replacement(word, replacement)
+        if replacement is None:
+            return word
 
 def latin_to_cyrillic_ru(text: str) -> str:
     """Safety net: Silero's alphabet is Cyrillic - ONE Latin letter in an SSML request makes the whole request fail
     ('NoneType' object has no attribute 'keys') and the chunk falls back to a flat plain-text synthesis. Whatever Latin
     is left after the pronunciation substitutions is transliterated roughly, so the chunk keeps pauses and prosody."""
+def _book_stress_for_text_engine(text: str, stress_dict: dict, syntax: str = "acute") -> str:
+    """Apply manual/book pronunciation entries and encode them for a TTS API.
+
+    Yandex and GenVoice use the documented project syntax (+ before vowel).
+    Neural engines without a documented token receive a Unicode combining
+    acute after the vowel; this is ordinary text and avoids leaking '+'.
+    """
+    protected, placeholders = apply_stress_dictionary_protected(text, stress_dict)
+    marked = restore_stress_placeholders(protected, placeholders)
+    if syntax == "plus":
+        return marked
+    # Ё is inherently stressed; don't add a redundant combining mark.
+    marked = re.sub(r"\+([Ёё])", r"\1", marked)
+    return re.sub(r"\+([АЕИОУЫЭЮЯаеёиоуыэюя])", lambda m: m.group(1) + "\u0301", marked)
+
+
     if not text or not re.search(r"[A-Za-z]", text):
         return text
 
@@ -4160,6 +4338,35 @@ def latin_to_cyrillic_ru(text: str) -> str:
         res = "".join(out)
         return res[:1].upper() + res[1:] if w[:1].isupper() else res
     return re.sub(r"[A-Za-z]+", conv, text)
+
+
+def _spoken_word_sequence(text: str) -> list[str]:
+    """Tokenize words while ignoring stress marks and punctuation."""
+    plain = str(text).replace("+", "")
+    return [w.lower().replace("ё", "е") for w in re.findall(r"[A-Za-zА-Яа-яЁё]+|\d+", plain)]
+
+
+def _ssml_spoken_word_sequence(value) -> list[str]:
+    """Extract lexical tokens from SSML (or split SSML parts) without tags."""
+    if isinstance(value, (list, tuple)):
+        return [w for part in value for w in _ssml_spoken_word_sequence(part)]
+    return _spoken_word_sequence(re.sub(r"<[^>]*>", " ", str(value)))
+
+
+_invalid_stress_replacements: set = set()
+
+
+def _validated_stress_replacement(word: str, replacement):
+    """Reject a pronunciation-dictionary entry that changes the source word."""
+    replacement = str(replacement)
+    if _stress_plain(replacement) == _stress_plain(word):
+        return replacement
+    key = (word.lower(), replacement)
+    if key not in _invalid_stress_replacements:
+        _invalid_stress_replacements.add(key)
+        print(f"Stress dictionary: ignored unsafe replacement {word!r} -> {replacement!r}; "
+              "pronunciation entries may add stress marks but must keep the same word.")
+    return None
 
 
 def pronunciation_digest(subs: dict, text: str) -> str:
@@ -4244,6 +4451,9 @@ DEFAULT_OFFLINE_STRESS_CORPUS_PATH = _app_paths.resolve_asset("stress_corpus_ru.
 _offline_stress_corpus: "dict | None" = None
 _offline_stress_corpus_load_failed = False
 
+        if replacement is None:
+            return word
+        replacement = _validated_stress_replacement(word, replacement)
 
 def _load_offline_stress_corpus(path: "Path | str | None" = None) -> dict:
     """Лениво загружает и кэширует офлайн-корпус ударений (см. описание
@@ -5594,6 +5804,7 @@ def run_silero(chapters, outdir: Path, start: int, speaker: str, sample_rate: in
             # разделитель сцен вроде "* * *" — нечего озвучивать, просто
             # короткая пауза вместо него, без обращения к TTS
             return np.zeros(int(sample_rate * 0.4), dtype=np.float32)
+_vad_device = "cpu"
         try:
             return synth_one(part_text, part_speaker)
         except Exception as e1:
@@ -6394,7 +6605,8 @@ def run_cosyvoice(chapters, outdir: Path, start: int, voice: str, sample_rate: i
                    chapter_indices=None, char_ranges=None, dialogue_voices=None, attribution=None,
                    should_stop=None, play_fn=None, stress_engine: str = "none",
                    strip_monosyllables: bool = True, stress_review: bool = False,
-                   book_stress_overrides_path=None):
+                   book_stress_overrides_path=None, reference_audio: str = "",
+                   reference_text: str = ""):
     """Озвучка через локальный сервис cosyvoice_rest_service.py (CosyVoice2,
     работает на GPU) — см. install_cosyvoice.bat/README для установки в
     отдельное окружение .venv_cosyvoice. В отличие от Silero/Yandex, у
@@ -6423,11 +6635,23 @@ def run_cosyvoice(chapters, outdir: Path, start: int, voice: str, sample_rate: i
 
     rest_url = rest_url.rstrip("/")
     kokoro_mode = rest_url.endswith(":5015")
-    stress_dict = {}
+    health = {}
+    try:
+        health = requests.get(f"{rest_url}/health", timeout=5).json()
+    except Exception:
+        pass
+    shtorm_mode = str(health.get("model", "")).endswith("Shtorm-VoxCPM2-RU")
+    espeech_mode = str(health.get("engine", "")).lower().startswith("espeech")
+    reference_audio = str(reference_audio or "").strip()
+    reference_text = str(reference_text or "").strip()
+    if reference_audio and not Path(reference_audio).is_file():
+        raise FileNotFoundError(f"Образец голоса Shtorm не найден: {reference_audio}")
+    stress_dict = {} if espeech_mode else load_stress_dictionary(
+        book_overrides_path=book_stress_overrides_path
+    )
     stress_accentor = None
-    if kokoro_mode:
+    if kokoro_mode or shtorm_mode:
         stress_engine = normalize_stress_engine(stress_engine)
-        stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
         if stress_engine == "silero":
             stress_accentor = _load_silero_stress()
             if stress_accentor is not None:
@@ -6453,12 +6677,9 @@ def run_cosyvoice(chapters, outdir: Path, start: int, voice: str, sample_rate: i
     # когда сервис падал на каждой фразе и вместо звука вставлял тишину,
     # так и осталась бы отмеченной как "уже озвучено" даже после того, как
     # сама причина ошибки исправлена - до этой правки так и произошло.
-    engine_tag = "unknown"
-    try:
-        health = requests.get(f"{rest_url}/health", timeout=5).json()
-        engine_tag = f"{health.get('engine')}:{health.get('service_version')}"
-    except Exception:
-        pass
+    engine_tag = f"{health.get('engine')}:{health.get('service_version')}"
+    if health.get("engine") == "voxcpm2":
+        engine_tag += f":{health.get('model')}"
 
     log_path = outdir / "cosyvoice_client.log"
     # Раньше в конце всегда печаталось "Готово", даже если половина
@@ -6565,9 +6786,14 @@ def run_cosyvoice(chapters, outdir: Path, start: int, voice: str, sample_rate: i
             text, mode="cosyvoice", voice=voice, sample_rate=sample_rate, max_len=max_len,
             sentence_break_ms=sentence_break_ms, paragraph_break_ms=paragraph_break_ms,
             comma_break_ms=comma_break_ms, engine=engine_tag,
-            stress_engine=stress_engine if kokoro_mode else "none",
-            stress_dict=stress_dict_digest(stress_dict, text) if kokoro_mode else "",
-            strip_monosyllables=bool(strip_monosyllables) if kokoro_mode else False,
+            stress_engine=stress_engine if (kokoro_mode or shtorm_mode) else "none",
+            stress_dict=stress_dict_digest(stress_dict, text) if not espeech_mode else "",
+            strip_monosyllables=bool(strip_monosyllables) if (kokoro_mode or shtorm_mode) else False,
+            reference_audio=(
+                (str(Path(reference_audio).resolve()), Path(reference_audio).stat().st_size,
+                 Path(reference_audio).stat().st_mtime_ns, reference_text)
+                if shtorm_mode and reference_audio else "unconditioned"
+            ),
             dialogue_voices=",".join(dialogue_voices) if dialogue_voices else "",
             attribution=(attribution.get("provider", ""), attribution.get("model", "")) if attribution else "",
         )
@@ -6582,7 +6808,7 @@ def run_cosyvoice(chapters, outdir: Path, start: int, voice: str, sample_rate: i
 
         print(f"[{idx}/{len(chapters)}] Озвучиваю (CosyVoice): {title} -> {fname}")
 
-        if kokoro_mode and stress_review:
+        if (kokoro_mode or shtorm_mode) and stress_review:
             run_stress_review_for_chapter(text, stress_dict, title, log)
 
         voice_groups = resolve_voice_groups(text, voice, dialogue_voices, outdir,
@@ -6608,7 +6834,7 @@ def run_cosyvoice(chapters, outdir: Path, start: int, voice: str, sample_rate: i
             tqdm(segments, desc=f"Гл.{idx}", unit="фрагм."), 1
         ):
             synth_text = part_text
-            if kokoro_mode:
+            if kokoro_mode or shtorm_mode:
                 synth_text = numbers_to_words_ru(synth_text)
                 protected, placeholders = apply_stress_dictionary_protected(synth_text, stress_dict)
                 marked = apply_stress_layers(protected, stress_engine, stress_accentor)
@@ -6733,7 +6959,7 @@ def run_piper(chapters, outdir: Path, start: int, voice: str, play: bool,
               sentence_break_ms: int = 250, paragraph_break_ms: int = 450,
               comma_break_ms: int = 120, on_progress=None,
               chapter_indices=None, char_ranges=None, dialogue_voices=None, attribution=None,
-              should_stop=None, play_fn=None):
+              should_stop=None, play_fn=None, book_stress_overrides_path=None):
     """Озвучка через Piper TTS — маленький и быстрый (в отличие от Silero и
     тем более cosyvoice) локальный CPU-движок без клонирования голоса,
     четыре готовых русских голоса (см. PIPER_VOICES). Синтезирует заметно
@@ -6814,6 +7040,8 @@ def run_piper(chapters, outdir: Path, start: int, voice: str, play: bool,
             continue
 
         print(f"[{idx}/{len(chapters)}] Озвучиваю (Piper): {title} -> {fname}")
+                **({"reference_audio": str(Path(reference_audio).resolve()),
+                    "reference_text": reference_text} if shtorm_mode and reference_audio else {}),
 
         voice_groups = resolve_voice_groups(
             text, voice, dialogue_voices, outdir, attribution=attribution,
@@ -6869,7 +7097,7 @@ def run_piper(chapters, outdir: Path, start: int, voice: str, play: bool,
 
 def run_offline(chapters, start: int, rate: int, voice_hint: str, voice_id: str = "", on_progress=None,
                  chapter_indices=None, char_ranges=None, dialogue_voice_ids=None, attribution=None,
-                 outdir: Path = None, should_stop=None):
+                 outdir: Path = None, should_stop=None, book_stress_overrides_path=None):
     """outdir здесь используется только для сохранения словаря "персонаж ->
     голос" при dialogue_voice_ids + attribution (offline-режим ничего не
     пишет на диск сам по себе — говорит вслух сразу) — если не передан,
@@ -6908,8 +7136,12 @@ def run_offline(chapters, start: int, rate: int, voice_hint: str, voice_id: str 
         if not dialogue_voice_ids:
             if on_progress:
                 on_progress(pos, total, 0, 1)
-            engine.say(text)
+            engine.say(_book_stress_for_text_engine(text, stress_dict))
             engine.runAndWait()
+            elif not espeech_mode:
+                synth_text = _book_stress_for_text_engine(
+                    numbers_to_words_ru(synth_text), stress_dict,
+                )
             if on_progress:
                 on_progress(pos, total, 1, 1)
             continue
@@ -6993,6 +7225,53 @@ def homograph_targets() -> set:
     except Exception:
         pass
     return t
+_PIPER_IPA_VOWELS = set("aeiouɑɐɒæəɛɜɞɪɨɵœɘʉʊʌɔɤɯɜ")
+
+
+def _piper_dictionary_phonemes(text: str, stress_dict: dict, voice) -> str:
+    """Encode dictionary stress as raw eSpeak phonemes for Piper.
+
+    Piper's Russian eSpeak frontend has no orthographic accent syntax. It
+    does accept raw phoneme blocks, so transcribe only dictionary-hit words,
+    move eSpeak's primary-stress phoneme to the dictionary-selected vowel,
+    and leave surrounding sentence phonemization intact.
+    """
+    if not stress_dict:
+        return text
+    protected, placeholders = apply_stress_dictionary_protected(text, stress_dict)
+    marked = restore_stress_placeholders(protected, placeholders)
+    word_re = re.compile(r"[А-Яа-яЁё]+(?:\+[А-Яа-яЁё]+)*", re.I)
+
+    def replace(match):
+        token = match.group(0)
+        if "+" not in token:
+            return token
+        plus_at = token.index("+")
+        plain = token.replace("+", "")
+        stressed_char_at = plus_at
+        while stressed_char_at < len(token) and token[stressed_char_at] == "+":
+            stressed_char_at += 1
+        prior_vowels = sum(ch.lower() in "аеёиоуыэюя" for ch in token[:plus_at])
+        try:
+            phoneme_groups = voice.phonemize(plain)
+            phonemes = list(phoneme_groups[0]) if len(phoneme_groups) == 1 else []
+        except Exception:
+            phonemes = []
+        vowel_indices = [i for i, phoneme in enumerate(phonemes)
+                         if phoneme.lower() in _PIPER_IPA_VOWELS]
+        if not phonemes or prior_vowels >= len(vowel_indices):
+            # Fail closed: never pass '+' to eSpeak as if it were a stress token.
+            return plain
+        phonemes = [p for p in phonemes if p != "ˈ"]
+        # Removing the prior stress marker shifts all later positions.
+        vowel_indices = [i for i, phoneme in enumerate(phonemes)
+                         if phoneme.lower() in _PIPER_IPA_VOWELS]
+        phonemes.insert(vowel_indices[prior_vowels], "ˈ")
+        return "[[" + "".join(phonemes) + "]]"
+
+    return word_re.sub(replace, marked)
+
+
 
 
 def _bbd_value(out_tok: str, target: bool = False) -> "tuple[str, bool]":
@@ -7043,6 +7322,7 @@ def scan_book_stress(chapters, silero_accentor, targets=None, log_fn=print, canc
                 hit = is_t and known
                 n_hits += hit
                 nxt = src[i + 1][1] if i + 1 < len(src) else None
+    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
                 joined = nxt is not None and para[e:nxt] != "" and para[e:nxt].strip() == ""
                 row.append((w.lower(), value, hit, joined, ci))
             n_words += len(row)
@@ -7059,6 +7339,7 @@ def derive_homograph_phrases(paras, max_phrases_per_word: int = 60,
     only_multi (default) a word is kept only when the book reads it in at least two ways. For each
     occurrence the first window (1-2 words around it) whose words occur with ONE reading of the target in
     the whole book is used, so the keys never contradict each other."""
+        part_text = _piper_dictionary_phonemes(part_text, stress_dict, piper_voice)
     readings: dict = {}                    # key -> {reading: [count, {chapters}]}
     occ: dict = {}                         # key -> [(para index, word index)]
     for pi, row in enumerate(paras):
@@ -7096,6 +7377,7 @@ def derive_homograph_phrases(paras, max_phrases_per_word: int = 60,
         for pi, wi in places:
             reading = paras[pi][wi][1]
             for (lo, hi), owners in zip(_BBD_WINDOWS, owners_by_window):
+            stress_dict=stress_dict_digest(stress_dict, text),
                 w = window(pi, wi, lo, hi)
                 if w and len(owners[w[0]]) == 1:
                     rec = picked.setdefault(w[0], [w[1], w[2], 0, reading, paras[pi][wi][4]])
@@ -7170,6 +7452,7 @@ def analyze_chapters_homographs(chapters, max_phrases_per_word: int = 60, only_m
     return entries, stats
 
 
+    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
 SUBCOMMANDS = ("fetch-models", "selftest", "serve-silero", "gui")
 
 
@@ -7217,6 +7500,8 @@ def run_subcommand(argv: "list[str]") -> int:
     if ns.command == "gui":
         from fb2_reader_gui import run_gui
         run_gui()
+        voice_groups = [(v, _book_stress_for_text_engine(t, stress_dict))
+                        for v, t in voice_groups]
         return 0
     return 2
 
@@ -7237,7 +7522,7 @@ def main():
     ap.add_argument("book", type=Path, nargs="?", help="путь к книге: FB2, EPUB, TXT, HTML/XHTML или DOCX")
     ap.add_argument("--gui", action="store_true", help="запустить графический интерфейс")
     ap.add_argument("--mode", choices=["online", "offline", "silero", "silero_rest", "cosyvoice", "piper",
-                                        "yandex", "genvoice", "qwen_tts", "qwen_tts_local"],
+                                        "yandex", "yandex_livetts", "genvoice", "qwen_tts", "qwen_tts_local"],
                      default="silero",
                      help="silero = нейросетевой голос локально через torch.hub; "
                           "silero_rest = синтез через Silero-REST-Service с интонационными паузами "
@@ -7331,10 +7616,11 @@ def main():
     ap.add_argument("--no-stress-review", action="store_true",
                      help="do not write the per-chapter review list "
                           "review_list.json (same as AUDIOBOOK_STRESS_REVIEW=0)")
-    ap.add_argument("--stress-engine", type=str, default="silero",
-                     choices=["silero", "none", "ruaccent", "silero_stress", "hybrid", "ollama", "lmstudio"],
-                     help="'silero' (default) - dictionary -> silero-stress -> grammar gate -> "
-                          "sanitizer; 'none' - switch automatic stress off. Legacy values "
+    ap.add_argument("--stress-engine", type=str, default="native",
+                     choices=["native", "silero", "none", "ruaccent", "silero_stress", "hybrid", "ollama", "lmstudio"],
+                     help="'native' (default) - Silero's built-in stress plus explicit dictionary entries; "
+                          "'silero' - dictionary -> silero-stress -> grammar gate -> sanitizer; "
+                          "'none' - dictionary plus Silero's built-in stress. Legacy values "
                           "(ruaccent/silero_stress/hybrid/ollama/lmstudio) are accepted and mean 'silero'.")
     ap.add_argument("--stress-ollama-model", type=str, default="", help=argparse.SUPPRESS)
     ap.add_argument("--ollama-host", type=str, default="",
@@ -7608,3 +7894,19 @@ if __name__ == "__main__":
     # `import fb2_reader` from the GUI must reuse this running module, not load a 2nd copy
     sys.modules.setdefault("fb2_reader", sys.modules["__main__"])
     main()
+    ap.add_argument("--yandex-livetts-voice", choices=list(YANDEX_LIVETTS_VOICES), default="irina",
+                     help="голос LiveTTS (режим yandex_livetts)")
+    ap.add_argument("--yandex-livetts-role", default="", choices=["", "neutral", "support", "sales", "formal", "casual", "narrator"],
+                     help="амплуа LiveTTS (пустое значение — амплуа по умолчанию голоса)")
+    ap.add_argument('--qwen-local-instruct', default=QWEN_TTS_LOCAL_INSTRUCT,
+                    help='Инструкция подачи локального Qwen 1.7B; пустая строка отключает её')
+    ap.add_argument('--qwen-local-seed', type=int, default=QWEN_TTS_LOCAL_SEED,
+                    help='Фиксированный seed локального Qwen (0..2147483647)')
+    elif args.mode == "yandex_livetts":
+        api_key = args.yandex_api_key or os.environ.get("YANDEX_API_KEY", "")
+        folder_id = args.yandex_folder_id or os.environ.get("YANDEX_FOLDER_ID", "")
+        run_yandex(chapters, args.outdir, args.start, args.play, api_key, folder_id,
+                   voice=args.yandex_livetts_voice, speed=args.yandex_speed,
+                   chapter_indices=chapter_indices, livetts=True,
+                   livetts_role=args.yandex_livetts_role)
+                            instruct=args.qwen_local_instruct, seed=args.qwen_local_seed,

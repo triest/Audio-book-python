@@ -41,6 +41,8 @@ __pycache__/
 # ставит install.bat, у каждого своё, гигабайты, в репозитории не нужно.
 .venv_cosyvoice3/
 .venv_kokoro/
+.venv_supertonic/
+supertonic3_models/
 .venv_voxcpm/
 
 # Local Tcl/Tk runtime copied for the Windows Tkinter launcher.
@@ -118,6 +120,9 @@ sample_book/
 *.auto_stress.json
 .venv_teratts/
 teraanaly_models/
+.venv_libra/
+libra_models/
+voxcpm_shtorm_models/
 
 /_app/CosyVoice/
 /_app/CosyVoice3/

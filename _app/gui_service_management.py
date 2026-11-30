@@ -18,7 +18,14 @@ from gui_shared import (
     COSYVOICE3_DEFAULT_REST_URL,
     COSYVOICE3_EXPECTED_SERVICE_VERSION,
     VOXCPM_EXPECTED_SERVICE_VERSION,
+    VOXCPM_MODEL_BASE,
+    VOXCPM_MODEL_SHTORM,
+    VOXCPM_SHTORM_MODEL_ID,
+    VOXCPM_MODEL_LABELS,
     KOKORO_EXPECTED_SERVICE_VERSION,
+    QWEN_EXPECTED_SERVICE_VERSION,
+    LIBRA_EXPECTED_SERVICE_VERSION,
+    SUPERTONIC3_EXPECTED_SERVICE_VERSION,
 )
 
 
@@ -55,6 +62,110 @@ class ServiceManagementMixin:
         except Exception:
             return False
 
+    def _ensure_libra_service_running(self, ready_timeout: float = 1800.0) -> bool:
+        """Start the Libra-TTS worker in the CUDA or ONNX runtime selected by install.bat."""
+        url = "http://127.0.0.1:5018"
+        if self._cosyvoice_model_loaded(url, expected_version=LIBRA_EXPECTED_SERVICE_VERSION):
+            return True
+        self._kill_process_on_port(5018)
+        app_dir = _app_dir()
+        app_root = app_dir.parent if app_dir.name == "_app" else app_dir
+        runtime_file = app_root / "libra_models" / ".runtime"
+        try:
+            runtime = runtime_file.read_text(encoding="ascii").strip().lower()
+        except OSError:
+            runtime = ""
+        venv_name = ".venv_cosyvoice" if runtime == "cuda" else ".venv_libra" if runtime == "onnx" else None
+        python = app_root / venv_name / "Scripts" / "python.exe" if venv_name else None
+        service = app_dir / "libra_rest_service.py"
+        if python is None or not python.exists() or not service.exists():
+            self._post_ui(lambda: self.log("Libra-TTS не установлен. Запустите install.bat libra."))
+            return False
+        env = dict(os.environ, LIBRA_PORT="5018", PYTHONIOENCODING="utf-8")
+        try:
+            self._libra_proc = subprocess.Popen(
+                [str(python), "-u", str(service)], cwd=str(app_dir), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                encoding="utf-8", errors="replace", bufsize=1,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+            proc = self._libra_proc
+
+            def pump_output():
+                if proc.stdout is None:
+                    return
+                for line in proc.stdout:
+                    line = line.rstrip()
+                    if line:
+                        self._post_ui(lambda message=line: self.log(f"  [Libra-TTS] {message}"))
+
+            threading.Thread(target=pump_output, daemon=True).start()
+        except Exception as exc:
+            self._post_ui(lambda e=str(exc): self.log(f"Не удалось запустить Libra-TTS: {e}"))
+            return False
+        deadline = time.time() + ready_timeout
+        while time.time() < deadline:
+            if self._cosyvoice_model_loaded(url, timeout=4, expected_version=LIBRA_EXPECTED_SERVICE_VERSION):
+                self._post_ui(lambda: self.log("Сервис Libra-TTS запущен."))
+                return True
+            if self._libra_proc.poll() is not None:
+                return False
+            time.sleep(1)
+        self._post_ui(lambda: self.log("Libra-TTS не успел загрузить модель за отведённое время."))
+        return False
+
+    def _ensure_supertonic3_service_running(self, ready_timeout: float = 900.0) -> bool:
+        """Start Supertonic 3 using the ONNX runtime installed by install.bat."""
+        url = "http://127.0.0.1:5019"
+        if self._cosyvoice_model_loaded(url, expected_version=SUPERTONIC3_EXPECTED_SERVICE_VERSION):
+            return True
+        self._kill_process_on_port(5019)
+        app_dir = _app_dir()
+        app_root = app_dir.parent if app_dir.name == "_app" else app_dir
+        runtime_file = app_root / "supertonic3_models" / ".runtime"
+        try:
+            runtime = runtime_file.read_text(encoding="ascii").strip().lower()
+        except OSError:
+            runtime = ""
+        env_name = ".venv_kokoro" if runtime.startswith("kokoro,") else ".venv_supertonic" if runtime.startswith("dedicated,") else None
+        python = app_root / env_name / "Scripts" / "python.exe" if env_name else None
+        service = app_dir / "supertonic3_rest_service.py"
+        if python is None or not python.exists() or not service.exists():
+            self._post_ui(lambda: self.log("Supertonic 3 не установлен. Запустите install.bat supertonic."))
+            return False
+        env = dict(os.environ, SUPERTONIC3_PORT="5019", PYTHONIOENCODING="utf-8")
+        try:
+            self._supertonic3_proc = subprocess.Popen(
+                [str(python), "-u", str(service)], cwd=str(app_dir), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                encoding="utf-8", errors="replace", bufsize=1,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+            proc = self._supertonic3_proc
+
+            def pump_output():
+                if proc.stdout is None:
+                    return
+                for line in proc.stdout:
+                    line = line.rstrip()
+                    if line:
+                        self._post_ui(lambda message=line: self.log(f"  [Supertonic 3] {message}"))
+
+            threading.Thread(target=pump_output, daemon=True).start()
+        except Exception as exc:
+            self._post_ui(lambda e=str(exc): self.log(f"Не удалось запустить Supertonic 3: {e}"))
+            return False
+        deadline = time.time() + ready_timeout
+        while time.time() < deadline:
+            if self._cosyvoice_model_loaded(url, timeout=4, expected_version=SUPERTONIC3_EXPECTED_SERVICE_VERSION):
+                self._post_ui(lambda: self.log("Сервис Supertonic 3 запущен."))
+                return True
+            if self._supertonic3_proc.poll() is not None:
+                return False
+            time.sleep(1)
+        self._post_ui(lambda: self.log("Supertonic 3 не успел загрузить модель за отведённое время."))
+        return False
+
     def _ensure_qwen_local_service_running(self, server_url: str, start_cmd: str,
                                             ready_timeout: float = 180.0) -> bool:
         """Аналог _ensure_rest_service_running/_ensure_cosyvoice_service_running,
@@ -66,19 +177,40 @@ class ServiceManagementMixin:
         False, чтобы потом (после озвучки) НЕ гасить чужой/ранее
         запущенный вручную процесс — глушим только то, что подняли сами."""
         self._qwen_local_started_by_us = False
+        from urllib.parse import urlparse
+        local = self._rest_url_is_local(server_url)
+        try:
+            with urllib.request.urlopen(server_url.rstrip('/') + '/health', timeout=2) as r:
+                health = json.load(r)
+        except Exception:
+            health = {}
+        if isinstance(health, dict) and health.get('service') == 'qwen3_tts':
+            if health.get('service_version') == QWEN_EXPECTED_SERVICE_VERSION:
+                return True
+            if not local:
+                self._post_ui(lambda: self.log('Удалённый Qwen использует старую версию сервиса.'))
+                return False
+            self._kill_process_on_port(urlparse(server_url).port or 5017)
         if self._ping_http_ok(server_url):
             self._post_ui( lambda: self.log(
                 f"Локальный сервер Qwen3-TTS уже отвечает на {server_url} — использую его."
             ))
             return True
 
-        if not start_cmd:
-            self._post_ui( lambda: self.log(
-                f"Локальный сервер Qwen3-TTS не отвечает на {server_url}, а команда "
-                "автозапуска не указана — запустите сервер вручную (см. блок "
-                "«Qwen3-TTS» справа) и повторите озвучку."
-            ))
-            return False
+        native = not start_cmd
+        if native:
+            if not local:
+                self._post_ui(lambda: self.log('Удалённый Qwen недоступен; автозапуск возможен только локально.'))
+                return False
+            root = _app_dir()
+            if root.name == '_app':
+                root = root.parent
+            python = root / '.venv_qwen' / 'Scripts' / 'python.exe'
+            script = root / '_app' / 'qwen_rest_service.py'
+            if not python.exists() or not script.exists():
+                self._post_ui(lambda: self.log('Для локального Qwen выполните install.bat qwen.'))
+                return False
+            start_cmd = [str(python), '-u', str(script)]
 
         if self._qwen_local_proc is None or self._qwen_local_proc.poll() is not None:
             try:
@@ -87,7 +219,12 @@ class ServiceManagementMixin:
                 )
                 if sys.platform == "win32":
                     popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-                self._qwen_local_proc = subprocess.Popen(start_cmd, shell=True, **popen_kwargs)
+                if native:
+                    popen_kwargs['env'] = dict(os.environ,
+                        QWEN_PORT=str(urlparse(server_url).port or 5017), PYTHONIOENCODING='utf-8')
+                    popen_kwargs['encoding'] = 'utf-8'
+                    popen_kwargs['errors'] = 'replace'
+                self._qwen_local_proc = subprocess.Popen(start_cmd, shell=not native, **popen_kwargs)
             except Exception as e:
                 err = str(e)
                 self._post_ui( lambda t=err: self.log(
@@ -331,7 +468,8 @@ class ServiceManagementMixin:
         except Exception:
             return False
     @staticmethod
-    def _cosyvoice_model_loaded(url: str, timeout: float = 3.0, expected_version: str = None) -> bool:
+    def _cosyvoice_model_loaded(url: str, timeout: float = 3.0, expected_version: str = None,
+                                expected_model: str = None) -> bool:
         """В отличие от _ping_rest_service (который считает сервис рабочим
         по любому HTTP-ответу), здесь мы проверяем именно то, что модель
         CosyVoice реально загрузилась И что запущенный сервис - это
@@ -366,6 +504,8 @@ class ServiceManagementMixin:
                 # это ещё более старая версия сервиса, до появления самой
                 # этой проверки, - тем более пора перезапустить).
                 if data.get("service_version") != expected_version:
+                    return False
+                if expected_model is not None and data.get("model") != expected_model:
                     return False
                 return True
         except Exception:
@@ -425,13 +565,27 @@ class ServiceManagementMixin:
         выбранной в выпадающем списке — уходит в переменную окружения
         TTS_ENGINE процесса сервиса."""
         mode = self._current_mode()
-        if mode == "voxcpm2":
+        if mode in ("voxcpm2", "shtorm_voxcpm2"):
             return "voxcpm2"
         if mode == "f5_tts":
             return "f5"
         if mode == "kokoro_ru":
             return "kokoro_ru"
         return COSYVOICE_ENGINE_CODES.get(self.cosyvoice_engine_var.get(), COSYVOICE_DEFAULT_ENGINE)
+    def _selected_voxcpm_model_key(self) -> str:
+        if self._current_mode() == "shtorm_voxcpm2":
+            return VOXCPM_MODEL_SHTORM
+        if self._current_mode() == "voxcpm2":
+            return VOXCPM_MODEL_BASE
+        value = self.voxcpm_model_var.get()
+        if value in VOXCPM_MODEL_LABELS:
+            return value
+        return {label: key for key, label in VOXCPM_MODEL_LABELS.items()}.get(value, VOXCPM_MODEL_BASE)
+    def _on_voxcpm_model_changed(self, event=None):
+        if (self._selected_voxcpm_model_key() == VOXCPM_MODEL_SHTORM
+                and self.stress_engine_var.get() == "native"):
+            self.stress_engine_var.set("silero")
+        self._update_mode_dependent_widgets()
     def _on_cosyvoice_engine_changed(self, event=None):
         """При смене движка в выпадающем списке уже запущенный сервис
         обслуживает запросы старым движком, пока его не перезапустить -
@@ -448,6 +602,7 @@ class ServiceManagementMixin:
         переключении ОБРАТНО с cosyvoice3 на любой другой движок -
         возвращаем URL по умолчанию, если пользователь не менял его сам
         вручную на что-то своё."""
+        self._update_mode_dependent_widgets()
         engine = self._cosyvoice_engine_code()
         current_url = self.cosyvoice_rest_url_var.get().strip()
         if engine == "cosyvoice3":
@@ -639,6 +794,17 @@ class ServiceManagementMixin:
         if engine in ("voxcpm2", "kokoro_ru"):
             if engine == "voxcpm2":
                 venv_name, script_name, port, expected = ".venv_voxcpm", "voxcpm_rest_service.py", 5014, VOXCPM_EXPECTED_SERVICE_VERSION
+                model_key = self._selected_voxcpm_model_key()
+                app_root = _app_dir().parent
+                expected_model = VOXCPM_MODEL_BASE
+                if model_key == VOXCPM_MODEL_SHTORM:
+                    model_path = app_root / "voxcpm_shtorm_models" / "Shtorm-VoxCPM2-RU"
+                    if not (model_path / "model.safetensors").is_file():
+                        self._post_ui(lambda: self.log(
+                            "Shtorm-VoxCPM2-RU не установлен. Выполните install.bat voxcpm-shtorm."
+                        ))
+                        return False
+                    expected_model = str(model_path.resolve())
             else:
                 venv_name, script_name, port, expected = ".venv_kokoro", "kokoro_rest_service.py", 5015, KOKORO_EXPECTED_SERVICE_VERSION
             # install.bat lives in the repository root, while source files are
@@ -657,11 +823,15 @@ class ServiceManagementMixin:
             if not py.exists() or not service_path.exists():
                 self._post_ui( lambda: self.log(f"Режим {engine} не установлен. Запустите install.bat."))
                 return False
-            if self._cosyvoice_model_loaded(rest_url, expected_version=expected):
+            expected_model_arg = expected_model if engine == "voxcpm2" else None
+            if self._cosyvoice_model_loaded(rest_url, expected_version=expected,
+                                            expected_model=expected_model_arg):
                 return True
             self._kill_process_on_port(port)
             env = dict(os.environ)
             env["VOXCPM_PORT" if engine == "voxcpm2" else "KOKORO_PORT"] = str(port)
+            if engine == "voxcpm2":
+                env["VOXCPM_MODEL_ID"] = expected_model
             try:
                 self._cosyvoice_proc = subprocess.Popen(
                     [str(py), str(service_path)], cwd=str(_app_dir()),
