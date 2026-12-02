@@ -176,6 +176,8 @@ TTS_MODES = {
     "genvoice": "GenVoice (облако, API, оплата в рублях)",
     "qwen_tts": "Qwen3-TTS (облако DashScope, платно, нужен API-ключ)",
     "qwen_tts_local": "Qwen3-TTS (локально, GPU, без интернета/карты)",
+    "qwen_ru_stress": "Qwen Ru-Stress-CF (локально, русский, клонирование голоса)",
+    "kitten_mini": "KittenTTS 2 Mini (локально, компактный русский голос)",
     "libra_tts": "Libra-TTS (локально, GPU, 16 языков, отдельный голосовой профиль)",
     "supertonic3": "Supertonic 3 (локально, быстрый ONNX, 31 язык)",
     "online": "Google TTS (нужен интернет)",
@@ -615,6 +617,20 @@ def _ordinals_with_suffix_ru(text: str) -> str:
     return _ORD_NUMBER_RE.sub(_repl, text)
 
 
+def _normalize_book_artifacts_for_speech(text: str) -> str:
+    """Normalize this book's imported footnotes, initials, and unit designation for speech."""
+    if not text:
+        return text
+    text = re.sub(r"(?i)\bnote\s+\d+\b", "", text)
+    # In this book 12.3 is the operation-group identifier, not the decimal 12.3.
+    text = re.sub(r"(?i)(оперативн\w*\s+групп\w*\s+)12\.3\b",
+                  r"\1двенадцать точка три", text)
+    for source, spoken in (("Д.Г.", "дэ гэ"), ("С.Ж.", "эс жэ"), ("Э.Ф.", "э фэ")):
+        text = re.sub(re.escape(source), spoken, text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)
+    return text
+
+
 def numbers_to_words_ru(text: str) -> str:
     """Заменяет числа словами (например "2026" -> "две тысячи двадцать
     шесть"). Без этого TTS-движки, у которых нет собственной нормализации
@@ -625,7 +641,11 @@ def numbers_to_words_ru(text: str) -> str:
     суффиксом ("5-го", "1909-й", "5019-м батальоном") превращаются в
     порядковые слова ("пятого", "…девятый", "…девятнадцатым"). Если пакет
     num2words не установлен — возвращает текст без изменений (не падает)."""
-    if num2words is None or not text:
+    if not text:
+        return text
+    # Handle a few literal FB2 artifacts before any TTS backend sees the text.
+    text = _normalize_book_artifacts_for_speech(text)
+    if num2words is None:
         return text
     text = _ordinals_with_suffix_ru(text)
 
@@ -681,6 +701,8 @@ def _params_fingerprint(text: str, **params) -> dict:
     нужно переозвучить."""
     fingerprint = dict(params)
     fingerprint["text_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if _normalize_book_artifacts_for_speech(text) != text:
+        fingerprint["book_artifact_normalization"] = "ru-initials-footnotes-v1"
     return fingerprint
 
 
@@ -3040,6 +3062,9 @@ LIBRA_TTS_STYLE_LABELS = {
     "documentary": "Документальный",
 }
 SUPERTONIC3_DEFAULT_URL = "http://127.0.0.1:5019"
+QWEN_RU_STRESS_DEFAULT_URL = "http://127.0.0.1:5021"
+KITTEN_MINI_DEFAULT_URL = "http://127.0.0.1:5020"
+KITTEN_MINI_VOICES = {"anastasia":"Анастасия", "natasha":"Наташа", "dmitri":"Дмитрий", "ivan":"Иван"}
 SUPERTONIC3_DEFAULT_VOICE = "F3"
 SUPERTONIC3_VOICES = {
     "F1": "F1 — женский",
@@ -3271,7 +3296,8 @@ def run_libra_tts(chapters, outdir: Path, start: int, play: bool, server_url: st
                   voice: str = LIBRA_TTS_DEFAULT_VOICE, style: str = "", pace: str = "",
                   seed: int = 0, on_progress=None, chapter_indices=None, char_ranges=None,
                   dialogue_voices=None, attribution=None, should_stop=None, play_fn=None,
-                  book_stress_overrides_path=None):
+                  book_stress_overrides_path=None, stress_engine: str = "silero",
+                  strip_monosyllables: bool = True, stress_review: bool = False):
     """Synthesize chapters through the isolated local Libra-TTS service."""
     import io as _io
     import time as _time
@@ -3283,6 +3309,26 @@ def run_libra_tts(chapters, outdir: Path, start: int, play: bool, server_url: st
                                  char_ranges=char_ranges)
     total = len(selection) or 1
     stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
+    # Libra has no native Russian stress engine. Always send explicit marks from
+    # silero-stress, even if a stale GUI setting or a direct caller requests
+    # "native"/"none". Fail loudly if the accentor cannot be loaded rather than
+    # silently synthesizing unaccented text.
+    stress_engine = "silero"
+    stress_accentor = _load_silero_stress()
+    if stress_accentor is None:
+        raise RuntimeError("Libra-TTS требует silero-stress, но модуль ударений не загрузился.")
+    if stress_accentor is not None:
+        set_keep_hyphens(True)
+        if book_stress_overrides_path:
+            learned = auto_collect_name_stress(
+                "\n".join(ch[1] for ch in chapters), stress_accentor,
+                book_auto_stress_cache_path(book_stress_overrides_path),
+            )
+            for word, marked_word in learned.items():
+                stress_dict.setdefault(word, marked_word)
+    reset_stress_review(label=Path(outdir).name)
+    set_stress_review(stress_review)
+    set_strip_monosyllables(strip_monosyllables)
     url = server_url.rstrip("/") + "/synthesize"
     log_path = outdir / "libra_tts_client.log"
 
@@ -3301,6 +3347,8 @@ def run_libra_tts(chapters, outdir: Path, start: int, play: bool, server_url: st
             break
         fingerprint = _params_fingerprint(
             text, mode="libra_tts", voice=voice, style=style, pace=pace, seed=seed,
+            stress_engine=stress_engine, strip_monosyllables=bool(strip_monosyllables),
+            stress_transport="silero-stress-u0301-v1",
             stress_dict=stress_dict_digest(stress_dict, text),
             dialogue_voices=",".join(dialogue_voices) if dialogue_voices else "",
             attribution=(attribution.get("provider", ""), attribution.get("model", "")) if attribution else "",
@@ -3314,10 +3362,28 @@ def run_libra_tts(chapters, outdir: Path, start: int, play: bool, server_url: st
                 on_progress(pos, total, 1, 1)
             continue
 
+        reset_stress_context()
+
         groups = resolve_voice_groups(text, voice, dialogue_voices, outdir,
                                       attribution=attribution, log_fn=log)
-        groups = [(group_voice, _book_stress_for_text_engine(group_text, stress_dict))
-                  for group_voice, group_text in groups]
+        if stress_review:
+            run_stress_review_for_chapter(text, stress_dict, title, log)
+        prepared_groups = []
+        stress_mark_count = 0
+        for group_voice, group_text in groups:
+            group_text = numbers_to_words_ru(group_text)
+            protected, placeholders = apply_stress_dictionary_protected(group_text, stress_dict)
+            marked = restore_stress_placeholders(
+                apply_stress_layers(protected, stress_engine, stress_accentor), placeholders
+            )
+            if strip_monosyllables:
+                marked = strip_monosyllable_stress(marked)
+            stress_mark_count += marked.count("+")
+            prepared_groups.append((
+                group_voice, _book_stress_for_text_engine(marked, stress_dict)
+            ))
+        log(f"silero-stress подготовил ударения: {stress_mark_count} явных меток; формат Libra — U+0301.")
+        groups = prepared_groups
         chunks = _chunk_voice_groups(groups, 1800)
         if not chunks:
             continue
@@ -3498,6 +3564,111 @@ def run_supertonic3(chapters, outdir: Path, start: int, play: bool, server_url: 
             (play_fn or play_file)(out_path)
 
     print(f"\nГотово. Файлы сохранены в: {outdir.resolve()}")
+
+
+def run_kitten_mini(chapters, outdir: Path, start: int, play: bool, server_url: str,
+                    voice: str = "anastasia", on_progress=None, chapter_indices=None,
+                    char_ranges=None, dialogue_voices=None, attribution=None,
+                    should_stop=None, play_fn=None, book_stress_overrides_path=None,
+                    stress_engine: str = "silero", stress_review: bool = False,
+                    strip_monosyllables: bool = True):
+    _run_stress_rest_tts("kitten_mini", chapters, outdir, start, play, server_url,
+        voice, on_progress, chapter_indices, char_ranges, dialogue_voices,
+        attribution, should_stop, play_fn, book_stress_overrides_path, stress_engine,
+        stress_review=stress_review, strip_monosyllables=strip_monosyllables)
+
+
+def run_qwen_ru_stress(chapters, outdir: Path, start: int, play: bool, server_url: str,
+                       reference_audio: str, reference_text: str, seed: int = 42,
+                       on_progress=None, chapter_indices=None, char_ranges=None,
+                       dialogue_voices=None, attribution=None, should_stop=None,
+                       play_fn=None, book_stress_overrides_path=None,
+                       stress_engine: str = "silero", stress_review: bool = False,
+                       strip_monosyllables: bool = True):
+    if not reference_audio.strip() or not reference_text.strip():
+        raise RuntimeError("Для Qwen Ru-Stress-CF укажите WAV-образец голоса и точную расшифровку.")
+    _run_stress_rest_tts("qwen_ru_stress", chapters, outdir, start, play, server_url,
+        "xenia", on_progress, chapter_indices, char_ranges, dialogue_voices,
+        attribution, should_stop, play_fn, book_stress_overrides_path, stress_engine,
+        reference_audio=reference_audio, reference_text=reference_text, seed=seed,
+        stress_review=stress_review,strip_monosyllables=strip_monosyllables)
+
+
+def _run_stress_rest_tts(mode, chapters, outdir, start, play, server_url, voice,
+                         on_progress, chapter_indices, char_ranges, dialogue_voices,
+                         attribution, should_stop, play_fn, book_stress_overrides_path,
+                         stress_engine, reference_audio="", reference_text="", seed=42,
+                         stress_review=False,strip_monosyllables=True):
+    """Shared long-form client for the Kitten Mini and Qwen RU Stress workers."""
+    import io as _io
+    import wave
+    import requests
+    outdir.mkdir(parents=True, exist_ok=True)
+    selection = _select_chapters(chapters, start=start, chapter_indices=chapter_indices,
+                                 char_ranges=char_ranges)
+    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
+    stress_engine = normalize_stress_engine(stress_engine)
+    reset_stress_review(label=Path(outdir).name)
+    set_stress_review(stress_review)
+    set_strip_monosyllables(strip_monosyllables)
+    accentor = _load_silero_stress() if stress_engine == "silero" else None
+    if accentor is not None:
+        set_keep_hyphens(True)
+        if book_stress_overrides_path:
+            for word, marked in auto_collect_name_stress("\n".join(ch[1] for ch in chapters), accentor,
+                    book_auto_stress_cache_path(book_stress_overrides_path)).items():
+                stress_dict.setdefault(word, marked)
+    url = server_url.rstrip("/") + "/synthesize"
+    for pos,(idx,title,text) in enumerate(selection,1):
+        if should_stop and should_stop(): break
+        fingerprint = _params_fingerprint(text, mode=mode, voice=voice, stress_engine=stress_engine,
+            stress_dict=stress_dict_digest(stress_dict,text), reference_audio=Path(reference_audio).name if reference_audio else "",
+            reference_text=reference_text, seed=seed, stress_review=bool(stress_review),
+            strip_monosyllables=bool(strip_monosyllables))
+        out_path=outdir/f"{idx:03d}_{sanitize_filename(title)}.wav"
+        if _is_already_done(out_path,fingerprint):
+            if play: (play_fn or play_file)(out_path)
+            if on_progress: on_progress(pos,len(selection),1,1)
+            continue
+        reset_stress_context()
+        if stress_review: run_stress_review_for_chapter(text,stress_dict,title)
+        groups=resolve_voice_groups(text,voice,dialogue_voices,outdir,attribution=attribution)
+        prepared=[]
+        for group_voice,group_text in groups:
+            group_text=numbers_to_words_ru(group_text)
+            protected,placeholders=apply_stress_dictionary_protected(group_text,stress_dict)
+            marked=restore_stress_placeholders(apply_stress_layers(protected,stress_engine,accentor),placeholders)
+            if strip_monosyllables: marked=strip_monosyllable_stress(marked)
+            marked=_book_stress_for_text_engine(marked,{})
+            prepared.append((group_voice,marked))
+        chunks=_chunk_voice_groups(prepared, 4000 if mode=="kitten_mini" else 120)
+        parts=[]
+        for no,(chunk,chunk_voice) in enumerate(chunks,1):
+            if should_stop and should_stop(): return
+            body={"text":chunk,"voice":chunk_voice}
+            if reference_audio:
+                body.update(reference_audio=reference_audio,reference_text=reference_text,seed=seed)
+            response=requests.post(url,json=body,timeout=1800)
+            if not response.ok:
+                raise RuntimeError(f"{mode}: фрагмент {no}/{len(chunks)}: HTTP {response.status_code}: {response.text[:400]}")
+            if not response.content.startswith(b"RIFF"): raise RuntimeError(f"{mode}: получен неверный WAV")
+            parts.append(response.content)
+            if on_progress: on_progress(pos,len(selection),no,len(chunks))
+        if not parts: continue
+        with wave.open(str(out_path),"wb") as combined:
+            params=None
+            for part_index,data in enumerate(parts):
+                with wave.open(_io.BytesIO(data),"rb") as part:
+                    current=(part.getnchannels(),part.getsampwidth(),part.getframerate())
+                    if params is None:
+                        params=current; combined.setnchannels(params[0]);combined.setsampwidth(params[1]);combined.setframerate(params[2])
+                    if current!=params: raise RuntimeError(f"{mode}: формат WAV изменился между фрагментами")
+                    combined.writeframes(part.readframes(part.getnframes()))
+                    if mode=="kitten_mini" and part_index<len(parts)-1:
+                        silence_frames=int(params[2]*0.22)
+                        combined.writeframesraw(b"\0"*(silence_frames*params[0]*params[1]))
+        _save_fingerprint(out_path,fingerprint)
+        if play: (play_fn or play_file)(out_path)
 
 
 def run_online(chapters, outdir: Path, play: bool, start: int, voice_lang: str, on_progress=None,
@@ -4312,6 +4483,7 @@ def _book_stress_for_text_engine(text: str, stress_dict: dict, syntax: str = "ac
     Neural engines without a documented token receive a Unicode combining
     acute after the vowel; this is ordinary text and avoids leaking '+'.
     """
+    text = _normalize_book_artifacts_for_speech(text)
     protected, placeholders = apply_stress_dictionary_protected(text, stress_dict)
     marked = restore_stress_placeholders(protected, placeholders)
     if syntax == "plus":

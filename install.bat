@@ -26,6 +26,8 @@ if /i "%~1"=="--list-models" (
     echo shtorm
     echo supertonic
     echo qwen
+    echo qwen-ru-stress
+    echo kitten-mini
     echo cosyvoice3
     echo llm
     exit /b 0
@@ -91,6 +93,8 @@ if not defined INSTALL_LOG_TEE (
 
 if defined AUDIOBOOK_INSTALL_KOKORO_ONLY goto :kokoro_only
 if /i "%~1"=="qwen" goto :qwen_only
+if /i "%~1"=="kitten-mini" goto :kitten_mini_only
+if /i "%~1"=="qwen-ru-stress" goto :qwen_ru_stress_only
 if /i "%~1"=="f5" goto :f5_only
 if /i "%~1"=="libra" goto :libra_only
 if /i "%~1"=="supertonic" goto :supertonic_only
@@ -974,6 +978,44 @@ if errorlevel 1 (
 "%VOX_PY%" _app\tools\install_voxcpm_shtorm.py
 if errorlevel 1 exit /b 1
 echo Shtorm-VoxCPM2-RU is ready. Select the separate Shtorm VoxCPM2-RU mode in the GUI.
+exit /b 0
+
+:kitten_mini_only
+rem KittenTTS Mini uses a separate package venv and the existing Torch runtime.
+set "KITTEN_ENV=%~dp0.venv_kitten_mini"
+set "KITTEN_PY=%KITTEN_ENV%\Scripts\python.exe"
+set "TORCH_RUNTIME_PY=%~dp0.venv_voxcpm\Scripts\python.exe"
+if not exist "%TORCH_RUNTIME_PY%" (echo The base VoxCPM2 Torch runtime is required. Run install.bat --console first.& exit /b 1)
+"%TORCH_RUNTIME_PY%" -c "import torch; print('Kitten backend:', 'CUDA' if torch.cuda.is_available() else 'CPU')"
+if errorlevel 1 exit /b 1
+if not exist "%KITTEN_PY%" py -3.11 -m venv "%KITTEN_ENV%"
+if not exist "%KITTEN_PY%" exit /b 1
+"%KITTEN_PY%" -m pip install "kittenml==0.9.8" --no-deps
+if errorlevel 1 exit /b 1
+"%KITTEN_PY%" -m pip install "huggingface-hub==0.36.2" soundfile phonemizer espeakng-loader numpy scipy fastapi uvicorn kitten-text-processing "misaki>=0.9.4" "spacy>=3.8" num2words onnxruntime diffusers omegaconf hydra-core s3tokenizer resemble-perth pyloudnorm brotli einops librosa safetensors
+if errorlevel 1 exit /b 1
+"%KITTEN_PY%" -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='KittenML/kitten-tts-2-mini', revision='8e89ae2a718ee4bb893c67d67657e520e6112faf', local_dir='kitten_tts_2_mini_models')"
+if errorlevel 1 exit /b 1
+echo KittenTTS 2 Mini and pinned model weights are ready.
+exit /b 0
+
+:qwen_ru_stress_only
+rem Qwen RU Stress uses a pinned package venv and the installed Torch runtime.
+set "QWEN_RU_ENV=%~dp0.venv_qwen_ru_stress"
+set "QWEN_RU_PY=%QWEN_RU_ENV%\Scripts\python.exe"
+if not exist "%QWEN_RU_PY%" py -3.11 -m venv "%QWEN_RU_ENV%"
+if not exist "%QWEN_RU_PY%" exit /b 1
+"%QWEN_RU_PY%" -m pip install "qwen-tts==0.1.1" "transformers==4.57.3" "tokenizers==0.22.2" "huggingface-hub==0.36.2" "accelerate==1.12.0" "onnxruntime==1.22.0" --no-deps
+if errorlevel 1 exit /b 1
+"%QWEN_RU_PY%" -m pip install fastapi uvicorn soundfile numpy scipy librosa einops safetensors pydantic
+if errorlevel 1 exit /b 1
+set "QWEN_TORCH_PY=%~dp0.venv_voxcpm\Scripts\python.exe"
+if not exist "%QWEN_TORCH_PY%" (echo Install the base VoxCPM2 Torch runtime first.& exit /b 1)
+"%QWEN_TORCH_PY%" -c "import torch; print('Qwen backend:', 'CUDA' if torch.cuda.is_available() else 'CPU')"
+if errorlevel 1 exit /b 1
+"%QWEN_TORCH_PY%" -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='siriusfreak/qwen3-tts-12hz-1.7b-ru-stress-cf', revision='c16b3af3db3095120efc1ebb73f6522442bcb3b1', local_dir='qwen3_tts_ru_stress_models')"
+if errorlevel 1 exit /b 1
+echo Qwen Russian stress-mark checkpoint is ready.
 exit /b 0
 
 :restore_kokoro_ort_cpu

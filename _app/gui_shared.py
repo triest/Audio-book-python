@@ -103,6 +103,8 @@ KOKORO_EXPECTED_SERVICE_VERSION = "2026-11-18.7-kokoro-init-progress"
 QWEN_EXPECTED_SERVICE_VERSION = "2026-11-22.2-restrained-prosody"
 LIBRA_EXPECTED_SERVICE_VERSION = "2026-11-29.4-libra-cpu-fallback"
 SUPERTONIC3_EXPECTED_SERVICE_VERSION = "2026-11-30.2-supertonic3-stress-marks"
+QWEN_RU_STRESS_EXPECTED_SERVICE_VERSION = "2026-12-01.4-ru-stress-short-audio-retry-cpu-fallback"
+KITTEN_MINI_EXPECTED_SERVICE_VERSION = "2026-12-01.2-ipa-stress-cpu-fallback"
 
 
 def _write_log_file(s: str):

@@ -26,10 +26,70 @@ from gui_shared import (
     QWEN_EXPECTED_SERVICE_VERSION,
     LIBRA_EXPECTED_SERVICE_VERSION,
     SUPERTONIC3_EXPECTED_SERVICE_VERSION,
+    KITTEN_MINI_EXPECTED_SERVICE_VERSION,
+    QWEN_RU_STRESS_EXPECTED_SERVICE_VERSION,
 )
 
 
 class ServiceManagementMixin:
+    def _ensure_added_tts_service(self, engine: str, port: int, venv: str,
+                                  script_name: str, expected: str,
+                                  ready_timeout: float = 900.0) -> bool:
+        """Start one of the separately installed Kitten/Qwen-RU workers."""
+        url=f"http://127.0.0.1:{port}"
+        try:
+            with urllib.request.urlopen(url+"/health",timeout=2) as response:
+                health=json.load(response)
+            if health.get("service_version")==expected and health.get("model_loaded"):
+                return True
+        except Exception:
+            pass
+        self._kill_process_on_port(port)
+        app_dir=_app_dir()
+        root=app_dir.parent if app_dir.name=="_app" else app_dir
+        python=root/venv/"Scripts"/"python.exe"
+        service=app_dir/script_name
+        if not python.exists() or not service.exists():
+            self._post_ui(lambda: self.log(f"{engine} не установлен. Выберите его в установщике install.bat."))
+            return False
+        env=dict(os.environ,PYTHONIOENCODING="utf-8")
+        env["KITTEN_MINI_PORT" if engine=="KittenTTS 2 Mini" else "QWEN_RU_STRESS_PORT"]=str(port)
+        proc=subprocess.Popen([str(python),"-u",str(service)],cwd=str(app_dir),env=env,
+            stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace",bufsize=1,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform=="win32" else 0)
+        setattr(self,"_"+("kitten_mini" if port==5020 else "qwen_ru_stress")+"_proc",proc)
+        def pump():
+            if proc.stdout is None: return
+            for line in proc.stdout:
+                line=line.rstrip()
+                if line: self._post_ui(lambda message=line: self.log(f"  [{engine}] {message}"))
+        threading.Thread(target=pump,daemon=True).start()
+        self._post_ui(lambda: self.log(f"Загружаю {engine} на GPU…"))
+        deadline=time.time()+ready_timeout
+        while time.time()<deadline:
+            try:
+                with urllib.request.urlopen(url+"/health",timeout=3) as response: health=json.load(response)
+                if health.get("service_version")==expected and health.get("model_loaded"):
+                    backend=health.get("backend")
+                    self._post_ui(lambda value=backend: self.log(f"{engine} готов ({value})."))
+                    return True
+                if health.get("error") and health.get("service_version")==expected:
+                    self._post_ui(lambda error=health['error']: self.log(f"{engine}: {error}"))
+                    return False
+            except Exception: pass
+            if proc.poll() is not None: return False
+            time.sleep(1)
+        self._post_ui(lambda: self.log(f"{engine} не загрузился за отведённое время."))
+        return False
+
+    def _ensure_kitten_mini_service_running(self) -> bool:
+        return self._ensure_added_tts_service("KittenTTS 2 Mini",5020,".venv_voxcpm",
+            "kitten_mini_rest_service.py",KITTEN_MINI_EXPECTED_SERVICE_VERSION)
+
+    def _ensure_qwen_ru_stress_service_running(self) -> bool:
+        return self._ensure_added_tts_service("Qwen Ru-Stress-CF",5021,".venv_voxcpm",
+            "qwen_ru_stress_rest_service.py",QWEN_RU_STRESS_EXPECTED_SERVICE_VERSION)
+
     @staticmethod
     def _rest_url_is_local(url: str) -> bool:
         from urllib.parse import urlparse

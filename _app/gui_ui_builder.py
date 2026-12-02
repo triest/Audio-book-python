@@ -693,6 +693,7 @@ class UIBuilderMixin:
         qwen_frame.pack(fill="x", pady=(8, 0))
 
         qrow = 0
+        self.kitten_mini_voice_var=tk.StringVar(value="anastasia")
         ttk.Label(qwen_frame, text="API-ключ (DashScope, облачный режим):").grid(
             row=qrow, column=0, sticky="w", pady=3
         )
@@ -807,6 +808,22 @@ class UIBuilderMixin:
 
         qwen_frame.columnconfigure(1, weight=1)
         self._qwen_frame = qwen_frame
+
+        qwen_ru_frame=ttk.LabelFrame(right_scroll,text="Qwen Ru-Stress-CF (клонирование голоса)",padding=10)
+        self.qwen_ru_reference_audio_var=tk.StringVar(value="")
+        ttk.Label(qwen_ru_frame,text="WAV-образец голоса (10–20 секунд):").grid(row=0,column=0,sticky="w",pady=3)
+        self.qwen_ru_reference_audio_entry=add_context_menu(ttk.Entry(qwen_ru_frame,textvariable=self.qwen_ru_reference_audio_var,state="disabled"))
+        self.qwen_ru_reference_audio_entry.grid(row=0,column=1,sticky="ew",pady=3)
+        self.qwen_ru_reference_browse=ttk.Button(qwen_ru_frame,text="Обзор…",state="disabled",command=lambda:self.qwen_ru_reference_audio_var.set(filedialog.askopenfilename(title="Выберите чистый образец голоса",filetypes=[("Аудио","*.wav *.flac *.mp3")]) or self.qwen_ru_reference_audio_var.get()))
+        self.qwen_ru_reference_browse.grid(row=0,column=2,padx=(6,0),pady=3)
+        ttk.Label(qwen_ru_frame,text="Точная расшифровка образца:").grid(row=1,column=0,sticky="w",pady=3)
+        self.qwen_ru_reference_text_var=tk.StringVar(value="")
+        self.qwen_ru_reference_text_entry=add_context_menu(ttk.Entry(qwen_ru_frame,textvariable=self.qwen_ru_reference_text_var,state="disabled"))
+        self.qwen_ru_reference_text_entry.grid(row=1,column=1,columnspan=2,sticky="ew",pady=3)
+        ttk.Label(qwen_ru_frame,text="Фразовые чанки до 120 символов сохраняют единый тембр и снижают риск обрыва. Установка: install.bat qwen-ru-stress.",foreground="#555",justify="left",wraplength=360).grid(row=2,column=0,columnspan=3,sticky="w",pady=(6,0))
+        qwen_ru_frame.columnconfigure(1,weight=1)
+        self._qwen_ru_frame=qwen_ru_frame
+        self._qwen_ru_frame.pack_forget()
 
         # --- Libra-TTS local voice controls ---
         libra_frame = ttk.LabelFrame(right_scroll, text="Libra-TTS (локальная модель)", padding=10)
@@ -1273,5 +1290,6 @@ class UIBuilderMixin:
         self.mode_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_mode_changed(prewarm=True))
         self.voice_combo.bind("<<ComboboxSelected>>", self._on_libra_voice_selected, add="+")
         self.voice_combo.bind("<<ComboboxSelected>>", self._on_supertonic3_voice_selected, add="+")
+        self.voice_combo.bind("<<ComboboxSelected>>", self._on_kitten_voice_selected, add="+")
         self.model_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_model_changed())
         self.protocol("WM_DELETE_WINDOW", self._on_close)

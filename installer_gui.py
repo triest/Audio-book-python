@@ -20,6 +20,8 @@ MODEL_CHOICES = {
     "shtorm": ("Shtorm VoxCPM2-RU", "Отдельный режим; русская модель хранится отдельно.", False),
     "supertonic": ("Supertonic 3", "Отдельный ONNX-режим; устанавливает модель и выбирает доступный backend.", False),
     "qwen": ("Qwen3-TTS (локальный)", "Отдельное Python-окружение и локальные веса.", False),
+    "qwen-ru-stress": ("Qwen Ru-Stress-CF", "Русские ударения и клонирование голоса; CUDA при наличии, иначе CPU.", False),
+    "kitten-mini": ("KittenTTS 2 Mini", "Компактный голос с IPA-ударениями; CUDA при наличии, иначе CPU.", False),
     "cosyvoice3": ("CosyVoice3", "Большое отдельное окружение и веса модели.", False),
     "llm": ("Локальный LLM", "Для Smart Emotion и кнопки «Спросить LLM».", False),
 }
@@ -56,7 +58,7 @@ class InstallerWindow:
 
         choices = ttk.LabelFrame(body, text="Дополнительные TTS-модели", padding=12)
         choices.pack(fill="x")
-        for key in ("voxcpm", "kokoro", "libra", "shtorm", "supertonic", "qwen"):
+        for key in ("voxcpm", "kokoro", "libra", "shtorm", "supertonic", "qwen", "qwen-ru-stress", "kitten-mini"):
             self._show_choice(choices, key)
 
         optional = ttk.LabelFrame(body, text="Дополнительные компоненты", padding=12)
@@ -69,6 +71,7 @@ class InstallerWindow:
             text=(
                 "Установка может занять долгое время и скачать несколько гигабайт. "
                 "Для Shtorm автоматически устанавливается VoxCPM2 runtime, если его ещё нет."
+                " Он также нужен моделям Qwen Ru-Stress-CF и KittenTTS 2 Mini."
             ),
             wraplength=760,
             justify="left",
@@ -161,9 +164,11 @@ class InstallerWindow:
             "AUDIOBOOK_INSTALL_LLM",
             "AUDIOBOOK_INSTALL_LLM_ONLY",
             "AUDIOBOOK_INSTALL_KOKORO_ONLY",
+            "AUDIOBOOK_INSTALL_KITTEN_MINI",
+            "AUDIOBOOK_INSTALL_QWEN_RU_STRESS",
         ):
             env.pop(name, None)
-        if "voxcpm" in selected or "shtorm" in selected:
+        if "voxcpm" in selected or "shtorm" in selected or "qwen-ru-stress" in selected or "kitten-mini" in selected:
             env["AUDIOBOOK_INSTALL_VOXCPM"] = "1"
         if "kokoro" in selected:
             env["AUDIOBOOK_INSTALL_KOKORO"] = "1"
@@ -171,6 +176,10 @@ class InstallerWindow:
             env["AUDIOBOOK_INSTALL_COSYVOICE3"] = "1"
         if "llm" in selected:
             env["AUDIOBOOK_INSTALL_LLM"] = "1"
+        if "kitten-mini" in selected:
+            env["AUDIOBOOK_INSTALL_KITTEN_MINI"] = "1"
+        if "qwen-ru-stress" in selected:
+            env["AUDIOBOOK_INSTALL_QWEN_RU_STRESS"] = "1"
 
         steps: list[tuple[list[str], str]] = [(["install.bat", "--console"], "Основная установка")]
         for key, arg, label in (
@@ -178,6 +187,8 @@ class InstallerWindow:
             ("shtorm", "voxcpm-shtorm", "Shtorm VoxCPM2-RU"),
             ("supertonic", "supertonic", "Supertonic 3"),
             ("qwen", "qwen", "Qwen3-TTS"),
+            ("qwen-ru-stress", "qwen-ru-stress", "Qwen Ru-Stress-CF"),
+            ("kitten-mini", "kitten-mini", "KittenTTS 2 Mini"),
         ):
             if key in selected:
                 steps.append((["install.bat", arg], label))

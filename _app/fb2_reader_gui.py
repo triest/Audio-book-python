@@ -39,6 +39,7 @@ from fb2_reader import (
     LIBRA_TTS_VOICES,
     LIBRA_TTS_STYLE_LABELS,
     SUPERTONIC3_DEFAULT_URL,
+    KITTEN_MINI_DEFAULT_URL, KITTEN_MINI_VOICES, QWEN_RU_STRESS_DEFAULT_URL,
     SUPERTONIC3_DEFAULT_VOICE,
     SUPERTONIC3_VOICES,
     book_manual_stress_overrides_path,
@@ -61,6 +62,7 @@ from fb2_reader import (
     run_qwen_tts_local,
     run_libra_tts,
     run_supertonic3,
+    run_kitten_mini, run_qwen_ru_stress,
 )
 from silero_config import (
     DEFAULT_SILERO_MODEL,
@@ -158,6 +160,7 @@ SETTINGS_FIELDS = [
     "qwen_local_instruct_var", "qwen_local_seed_var",
     "libra_voice_var", "libra_style_var", "libra_pace_var", "libra_seed_var",
     "supertonic3_voice_var", "supertonic3_speed_var", "supertonic3_steps_var",
+    "kitten_mini_voice_var", "qwen_ru_reference_audio_var", "qwen_ru_reference_text_var",
     "dialogue_var", "attribution_var", "attribution_provider_var",
     "attribution_api_key_var", "attribution_model_var", "attribution_folder_id_var",
     "ollama_host_var", "sv_llm_backend_var", "sv_llm_model_var",
@@ -201,6 +204,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         self._qwen_local_started_by_us = False
         self._libra_proc: subprocess.Popen | None = None
         self._supertonic3_proc: subprocess.Popen | None = None
+        self._kitten_mini_proc: subprocess.Popen | None = None
+        self._qwen_ru_stress_proc: subprocess.Popen | None = None
         self._mixer_ready = False
 
         # Запоминаем последнюю папку, открытую в каждом отдельном диалоге
@@ -751,7 +756,9 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
 
     def _on_mode_changed(self, prewarm: bool = False):
         mode = self._current_mode()
-        if mode in ("shtorm_voxcpm2", "supertonic3") and self.stress_engine_var.get() == "native":
+        if mode == "libra_tts" or (
+            mode in ("shtorm_voxcpm2", "supertonic3") and self.stress_engine_var.get() == "native"
+        ):
             self.stress_engine_var.set("silero")
         self.mode_desc.configure(text=TTS_MODES.get(mode, ""))
         self._update_mode_dependent_widgets()
@@ -787,7 +794,9 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         silero_like = mode in ("silero", "silero_rest")
         shtorm_stress_supported = mode == "shtorm_voxcpm2"
         pauses_supported = mode in ("silero", "silero_rest", "cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru", "piper")
-        silero_stress_supported = silero_like or shtorm_stress_supported or supertonic3_mode
+        kitten_mode = mode == "kitten_mini"
+        qwen_ru_mode = mode == "qwen_ru_stress"
+        silero_stress_supported = silero_like or shtorm_stress_supported or supertonic3_mode or libra_mode or kitten_mode or qwen_ru_mode
         kokoro_stress_supported = mode == "kokoro_ru"
         stress_controls_supported = silero_stress_supported or kokoro_stress_supported
         asr_repair_supported = mode == "silero_rest"
@@ -797,7 +806,9 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         self.emphasis_check.configure(state="normal" if mode == "silero_rest" else "disabled")
         self.accent_check.configure(state="normal" if silero_stress_supported else "disabled")
         self.yo_check.configure(state="normal" if silero_like else "disabled")
-        self.stress_engine_combo.configure(state="readonly" if silero_stress_supported else "disabled")
+        self.stress_engine_combo.configure(
+            state="readonly" if silero_stress_supported and not libra_mode else "disabled"
+        )
         self.kokoro_stress_combo.configure(state="readonly" if kokoro_stress_supported else "disabled")
         self.stress_review_check.configure(
             state="normal" if silero_stress_supported or kokoro_stress_supported else "disabled"
@@ -874,6 +885,10 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         self.libra_seed_spin.configure(state="normal" if libra_mode else "disabled")
         self.supertonic3_speed_spin.configure(state="normal" if supertonic3_mode else "disabled")
         self.supertonic3_steps_spin.configure(state="normal" if supertonic3_mode else "disabled")
+        for widget_name in ("qwen_ru_reference_audio_entry", "qwen_ru_reference_text_entry", "qwen_ru_reference_browse"):
+            widget=getattr(self,widget_name,None)
+            if widget is not None: widget.configure(state="normal" if qwen_ru_mode else "disabled")
+        self.dialogue_check.configure(state="disabled" if kitten_mode or qwen_ru_mode else "normal")
         if mode in ("qwen_tts", "qwen_tts_local"):
             self._refresh_qwen_voice_list(mode)
 
@@ -896,6 +911,7 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         self._qwen_frame.pack_forget()
         self._libra_frame.pack_forget()
         self._supertonic3_frame.pack_forget()
+        self._qwen_ru_frame.pack_forget()
         self._shtorm_reference_frame.pack_forget()
         self._intonation_frame.pack_forget()
         self._intonation_frame.configure(
@@ -907,6 +923,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             self._genvoice_frame.pack(fill="x", pady=(8, 0))
         if mode in ("qwen_tts", "qwen_tts_local"):
             self._qwen_frame.pack(fill="x", pady=(8, 0))
+        if qwen_ru_mode:
+            self._qwen_ru_frame.pack(fill="x", pady=(8, 0))
         if libra_mode:
             self._libra_frame.pack(fill="x", pady=(8, 0))
         if supertonic3_mode:
@@ -956,6 +974,11 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             self.voice_combo.current(0)
         elif mode in ("qwen_tts", "qwen_tts_local"):
             self._set_qwen_voice_placeholder()
+        elif qwen_ru_mode:
+            self.voice_combo.configure(values=["Голос задаётся WAV-образцом ниже"],state="disabled")
+            self.voice_combo.current(0)
+        elif kitten_mode:
+            self._set_kitten_mini_voices()
         elif libra_mode:
             self._set_libra_voices()
         elif supertonic3_mode:
@@ -1009,6 +1032,22 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
     def _set_qwen_voice_placeholder(self):
         self.voice_combo.configure(values=["см. блок «Qwen3-TTS» ниже"], state="disabled")
         self.voice_combo.current(0)
+
+    def _set_kitten_mini_voices(self):
+        self._kitten_voice_keys=list(KITTEN_MINI_VOICES)
+        labels=[f"{key} — {KITTEN_MINI_VOICES[key]}" for key in self._kitten_voice_keys]
+        self.voice_combo.configure(values=labels,state="readonly")
+        selected=self.kitten_mini_voice_var.get()
+        self.voice_combo.current(self._kitten_voice_keys.index(selected) if selected in self._kitten_voice_keys else 0)
+
+    def _selected_kitten_mini_voice(self):
+        keys=getattr(self,"_kitten_voice_keys",list(KITTEN_MINI_VOICES))
+        idx=self.voice_combo.current()
+        return keys[idx] if 0<=idx<len(keys) else "anastasia"
+
+    def _on_kitten_voice_selected(self,_event=None):
+        if self._current_mode()=="kitten_mini":
+            self.kitten_mini_voice_var.set(self._selected_kitten_mini_voice())
 
     def _set_libra_voices(self):
         self._libra_voice_keys = list(LIBRA_TTS_VOICES)
@@ -1400,6 +1439,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         if not self.dialogue_var.get():
             return None
         mode = self._current_mode()
+        if mode in ("kitten_mini", "qwen_ru_stress"):
+            return None
         if mode == "yandex":
             main_voice = self._selected_yandex_voice()
         elif mode == "yandex_livetts":
@@ -1416,6 +1457,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             main_voice = self._selected_libra_voice()
         elif mode == "supertonic3":
             main_voice = self._selected_supertonic3_voice()
+        elif mode == "kitten_mini":
+            main_voice = self._selected_kitten_mini_voice()
         elif mode == "piper":
             main_voice = self._selected_piper_voice()
         else:
@@ -1829,6 +1872,31 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                     finally:
                         if self.qwen_local_auto_stop_var.get():
                             self._stop_qwen_local_service()
+                elif mode == "qwen_ru_stress":
+                    self._post_ui(lambda:self.log("Проверяю локальный Qwen Ru-Stress-CF…"))
+                    if not self._ensure_qwen_ru_stress_service_running():
+                        raise RuntimeError("Не удалось запустить Qwen Ru-Stress-CF. Проверьте install.bat qwen-ru-stress и журнал.")
+                    run_qwen_ru_stress(
+                        self.chapters,outdir,start,play,QWEN_RU_STRESS_DEFAULT_URL,
+                        reference_audio=self.qwen_ru_reference_audio_var.get().strip(),
+                        reference_text=self.qwen_ru_reference_text_var.get().strip(),seed=42,
+                        on_progress=self._on_synthesis_progress,chapter_indices=chapter_indices,
+                        char_ranges=char_ranges,should_stop=lambda:self._stop_requested,
+                        play_fn=self._embedded_play,stress_engine=self.stress_engine_var.get(),
+                        stress_review=self.stress_review_var.get(),strip_monosyllables=self.strip_mono_var.get(),
+                        book_stress_overrides_path=book_manual_stress_overrides_path(self.book_path) if self.book_path else None)
+                elif mode == "kitten_mini":
+                    self._post_ui(lambda:self.log("Проверяю локальный KittenTTS 2 Mini…"))
+                    if not self._ensure_kitten_mini_service_running():
+                        raise RuntimeError("Не удалось запустить KittenTTS 2 Mini. Проверьте install.bat kitten-mini и журнал.")
+                    run_kitten_mini(
+                        self.chapters,outdir,start,play,KITTEN_MINI_DEFAULT_URL,
+                        voice=self._selected_kitten_mini_voice(),on_progress=self._on_synthesis_progress,
+                        chapter_indices=chapter_indices,char_ranges=char_ranges,
+                        should_stop=lambda:self._stop_requested,play_fn=self._embedded_play,
+                        book_stress_overrides_path=book_manual_stress_overrides_path(self.book_path) if self.book_path else None,
+                        stress_engine=self.stress_engine_var.get(),stress_review=self.stress_review_var.get(),
+                        strip_monosyllables=self.strip_mono_var.get())
                 elif mode == "libra_tts":
                     self._post_ui(lambda: self.log(
                         "Проверяю локальный сервис Libra-TTS (первая загрузка модели может занять несколько минут)…"
@@ -1847,6 +1915,9 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                         chapter_indices=chapter_indices, char_ranges=char_ranges,
                         dialogue_voices=dialogue_voices, attribution=attribution,
                         should_stop=lambda: self._stop_requested, play_fn=self._embedded_play,
+                        stress_engine=self.stress_engine_var.get(),
+                        strip_monosyllables=self.strip_mono_var.get(),
+                        stress_review=self.stress_review_var.get(),
                         book_stress_overrides_path=(
                             book_manual_stress_overrides_path(self.book_path) if self.book_path else None
                         ),
@@ -2070,6 +2141,10 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                 self._supertonic3_proc.terminate()
             except Exception:
                 pass
+        for proc in (self._kitten_mini_proc, self._qwen_ru_stress_proc):
+            if proc is not None and proc.poll() is None:
+                try: proc.terminate()
+                except Exception: pass
         if self._rest_proc is not None and self._rest_proc.poll() is None:
             if messagebox.askyesno(
                 "Сервис Silero REST",
