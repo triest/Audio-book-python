@@ -4484,8 +4484,25 @@ def _book_stress_for_text_engine(text: str, stress_dict: dict, syntax: str = "ac
     acute after the vowel; this is ordinary text and avoids leaking '+'.
     """
     text = _normalize_book_artifacts_for_speech(text)
-    protected, placeholders = apply_stress_dictionary_protected(text, stress_dict)
-    marked = restore_stress_placeholders(protected, placeholders)
+    # Callers such as Libra and the Silero stress layers may already have
+    # accentuated some words. Apply dictionary entries only to the unmarked
+    # spans, without inserting text placeholders (which can be read as words
+    # by a TTS after an imperfect restore).
+    if re.search(r"[А-Яа-яЁё]*\+[А-Яа-яЁё]+", text):
+        parts = re.split(r"([А-Яа-яЁё]*\+[А-Яа-яЁё]+)", text)
+        converted = []
+        for part in parts:
+            if not part:
+                continue
+            if "+" in part and re.fullmatch(r"[А-Яа-яЁё]*\+[А-Яа-яЁё]+", part):
+                converted.append(part)
+                continue
+            protected, placeholders = apply_stress_dictionary_protected(part, stress_dict)
+            converted.append(restore_stress_placeholders(protected, placeholders))
+        marked = "".join(converted)
+    else:
+        protected, placeholders = apply_stress_dictionary_protected(text, stress_dict)
+        marked = restore_stress_placeholders(protected, placeholders)
     if syntax == "plus":
         return marked
     # Ё is inherently stressed; don't add a redundant combining mark.
