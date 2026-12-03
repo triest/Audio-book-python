@@ -424,16 +424,105 @@ def scan_chapter(worker, wav_path, text: str) -> list:
     src, kinds = source_boundaries(text)
     try:
         with wave.open(str(wav_path), "rb") as w:
-            seconds = w.getnframes() / float(w.getframerate())
-    except (OSError, EOFError, wave.Error):
-        seconds = 1500.0
+            frames, rate, channels, width = w.getnframes(), w.getframerate(), w.getnchannels(), w.getsampwidth()
+            if frames <= 0 or rate <= 0 or channels <= 0 or width not in (1, 2, 4):
+                return [{"kind": "invalid_audio", "t": 0.0, "text": "Пустой WAV или неподдерживаемый PCM-формат"}]
+            seconds = frames / float(rate)
+            import numpy as np
+            peak = 0.0
+            clipped = total = 0
+            silent_frames = longest_silence = silence_run = processed_frames = 0
+            silence_start = longest_silence_start = 0.0
+            hop = max(1, rate // 10)  # 100 ms windows
+            left = frames
+            while left:
+                count = min(left, rate * 10)
+                raw = w.readframes(count)
+                dtype = {1: np.uint8, 2: np.int16, 4: np.int32}[width]
+                samples = np.frombuffer(raw, dtype=dtype).astype(np.float32)
+                if width == 1:
+                    samples = (samples - 128.0) / 128.0
+                else:
+                    samples /= float(2 ** (8 * width - 1))
+                if channels > 1:
+                    samples = samples[:len(samples) // channels * channels].reshape(-1, channels).mean(axis=1)
+                if len(samples):
+                    peak = max(peak, float(np.max(np.abs(samples))))
+                    clipped += int(np.count_nonzero(np.abs(samples) >= 0.999))
+                    total += len(samples)
+                    usable = len(samples) // hop * hop
+                    if usable:
+                        rms = np.sqrt(np.mean(samples[:usable].reshape(-1, hop) ** 2, axis=1))
+                        for window_no, is_quiet in enumerate(rms < 0.005):
+                            if is_quiet:
+                                if silence_run == 0:
+                                    silence_start = processed_frames / float(rate) + window_no / 10.0
+                                silence_run += 1
+                                silent_frames += 1
+                                if silence_run > longest_silence:
+                                    longest_silence = silence_run
+                                    longest_silence_start = silence_start
+                            else:
+                                silence_run = 0
+                    processed_frames += count
+                left -= count
+    except (OSError, EOFError, wave.Error, ValueError) as exc:
+        return [{"kind": "invalid_audio", "t": 0.0, "text": f"Не удалось прочитать WAV: {exc}"}]
+
+    audio_flags = []
+    silence_share = silent_frames / max(total / hop, 1)
+    if peak < 0.005 or (seconds >= 10 and silence_share >= 0.8):
+        audio_flags.append({"kind": "silent_audio", "t": 0.0, "text": "В файле почти нет звука"})
+    if longest_silence >= 300:  # 30 s; excludes ordinary pauses and scene breaks
+        audio_flags.append({"kind": "long_silence", "t": longest_silence_start,
+                            "text": f"Найдена тишина длиной около {longest_silence / 10:.0f} с"})
+    if total and clipped / total >= 0.001:
+        audio_flags.append({"kind": "clipping", "t": 0.0,
+                            "text": f"Возможное цифровое перегружение: {clipped} отсчётов у предела"})
+    if peak < 0.005 or (seconds >= 10 and silence_share >= 0.8):
+        return audio_flags
     # small decodes ~8 s per minute of audio (a 45-minute chapter: 376 s) - far over the 180 s of a single chunk
-    defects = chunk_defects(src, worker.transcribe(str(wav_path), timeout=300.0 + seconds * 0.6), lead_ok=True, kinds=kinds)
+    words = worker.transcribe(str(wav_path), timeout=300.0 + seconds * 0.6)
+    defects = chunk_defects(src, words, lead_ok=True, kinds=kinds)
+
+    # Keep a conservative chapter-level review queue for substantial text
+    # mismatches that are too short to trigger chunk auto-repair. Require both
+    # a multiword gap and insufficient audio time so ordinary ASR spelling or
+    # inflection errors do not look like swallowed speech.
+    src_keep = [i for i, word in enumerate(src) if not _NUMERAL_RE.match(word)]
+    src_check = [src[i] for i in src_keep]
+    asr_check = _asr_without_numbers(words)
+    asr_check = [x for x in asr_check if norm(x.get("w", ""))]
+    sm = difflib.SequenceMatcher(None, src_check, [norm(x["w"]) for x in asr_check], autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        missing_count = i2 - i1
+        if tag in ("delete", "replace") and 3 <= missing_count < MISSING_WORDS:
+            t_prev = asr_check[j1 - 1]["e"] if j1 > 0 else None
+            t_next = asr_check[j2]["s"] if j2 < len(asr_check) else None
+            if (t_prev is not None and t_next is not None
+                    and t_next - t_prev < MISSING_SEC_PER_WORD * missing_count
+                    and t_next > TITLE_ZONE_S):
+                expected = " ".join(src_check[i1:i2])[:120]
+                heard = " ".join(norm(x["w"]) for x in asr_check[j1:j2])[:80]
+                defects.append({"kind": "alignment", "t": round(float(t_next), 2),
+                                "text": f"Ожидалось: {expected}; распознано: {heard or 'ничего'}"})
+        elif tag == "insert" and j2 > j1:
+            inserted = [norm(x["w"]) for x in asr_check[j1:j2]]
+            repeated_word = ((j1 > 0 and inserted[0] == norm(asr_check[j1 - 1]["w"]))
+                             or (j2 < len(asr_check) and inserted[-1] == norm(asr_check[j2]["w"])))
+            if len(inserted) >= 3 or repeated_word:
+                t = float(asr_check[j1]["s"])
+                if t > TITLE_ZONE_S:
+                    expected = " ".join(src_check[max(0, i1 - 3):i1 + 3])[:120]
+                    defects.append({"kind": "alignment", "t": round(t, 2),
+                                    "text": f"Лишнее/повтор в распознавании: {' '.join(inserted)[:80]}; "
+                                            f"окрестность текста: {expected}"})
+
     def real(d):
         if d["kind"] == "gap" and kinds[d["src_index"]] == "p" and d["t1"] - d["t0"] < 1.6:
             return False   # paragraph pause up to the 99.9th percentile (1.6 s) is normal: chunk joins add silence the chunk check never sees
         return d.get("t", 0.0) > TITLE_ZONE_S or d["kind"] == "hum"
-    return [d for d in defects if real(d)]
+    return audio_flags + [d for d in defects if real(d)]
 
 
 def cut_clip(wav_path, t: float, before: float = 3.0, after: float = 4.0, dst: "str | None" = None) -> str:

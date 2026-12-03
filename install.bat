@@ -2,8 +2,8 @@
 rem Sets up a Python environment and installs all dependencies for this
 rem program into a .venv folder next to this file. Does not touch the
 rem system Python at all -- everything is installed only into that local
-rem folder. Safe to run again (e.g. after updating the files) -- anything
-rem already installed is simply skipped.
+rem folder. Safe to run again: unpinned application packages are upgraded;
+rem exact pins and verified CUDA/model stacks stay at compatible versions.
 rem
 rem NOTE: this file's own messages are in English on purpose -- Windows
 rem consoles vary a lot in code page / font support, and Cyrillic text in
@@ -13,6 +13,9 @@ rem prints and displays everything in Russian as usual -- only this
 rem installer script's own scaffolding text is in English.
 
 setlocal enabledelayedexpansion
+
+if not defined AUDIOBOOK_INSTALL_UPGRADE set "AUDIOBOOK_INSTALL_UPGRADE=1"
+if "%AUDIOBOOK_INSTALL_UPGRADE%"=="1" if not defined AUDIOBOOK_NO_UPGRADE set "AUDIOBOOK_PIP_UPGRADE_FLAG=--upgrade"
 
 cd /d "%~dp0"
 
@@ -62,13 +65,13 @@ rem AUDIOBOOK_INSTALL_XTTS=1 enables the XTTS fallback and its ~2 GB model.
 rem AUDIOBOOK_INSTALL_COSYVOICE3=1 and AUDIOBOOK_INSTALL_LLM=1 enable their
 rem separate optional stacks. VoxCPM2 and Kokoro-RU are installed by default.
 
-rem Keep pip quiet and deterministic on repeat runs.  pip already skips a
-rem package whose installed version satisfies the requirement; these settings
-rem also avoid the version check prompt and prefer cached binary wheels.
+rem Standard installs update unpinned requirements. Exact pins preserve
+rem validated runtime compatibility. Set AUDIOBOOK_NO_UPGRADE=1 to disable upgrades.
 set "PIP_DISABLE_PIP_VERSION_CHECK=1"
 set "PIP_NO_INPUT=1"
 set "PIP_PREFER_BINARY=1"
-set "PIP_UPGRADE_STRATEGY=only-if-needed"
+set "AUDIOBOOK_PIP_UPGRADE_STRATEGY=only-if-needed"
+rem Standard installs upgrade unpinned packages; AUDIOBOOK_NO_UPGRADE=1 disables that behavior.
 
 cd /d "%~dp0"
 
@@ -96,6 +99,7 @@ if /i "%~1"=="qwen" goto :qwen_only
 if /i "%~1"=="kitten-mini" goto :kitten_mini_only
 if /i "%~1"=="qwen-ru-stress" goto :qwen_ru_stress_only
 if /i "%~1"=="f5" goto :f5_only
+if /i "%~1"=="xtts" goto :xtts_only
 if /i "%~1"=="libra" goto :libra_only
 if /i "%~1"=="supertonic" goto :supertonic_only
 if /i "%~1"=="voxcpm-shtorm" goto :voxcpm_shtorm_only
@@ -166,12 +170,10 @@ echo Checking dependencies and model files...
 echo Missing or incompatible packages will be downloaded automatically.
 echo.
 
-rem Keep the venv's bundled pip on repeat installs. An unpinned `pip install pip`
-rem contacts the index and upgrades the installer itself on every run, even
-rem when all application dependencies are already present.
+rem Keep pip itself stable. Application packages below upgrade unless pinned.
 
 rem Base dependencies - needed almost always (fb2 parsing, GUI, downloads)
-"%VENV_PY%" -m pip install lxml numpy tqdm requests
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% lxml numpy tqdm requests
 if errorlevel 1 goto :warn_partial
 
 rem Offline stress dictionary (~1.68M Russian words/forms, ~10 MB gzipped,
@@ -188,9 +190,8 @@ rem prints a warning and fb2_reader.py keeps working without it.
 
 rem Local Silero synthesis (the main, recommended mode)
 rem CUDA build of torch in the MAIN venv (plain PyPI "torch" is CPU-only; Silero TTS can use the GPU).
-rem Skip the download when any working CUDA build is already present.  The
-rem old command installed torch/torchaudio again on every run because the
-rem unqualified package names could resolve to a different wheel index.
+rem Keep the known-good CUDA wheel build pinned. Torch changes require a
+rem deliberate compatibility check across all local model environments.
 "%VENV_PY%" -c "import importlib.metadata as m,sys; from pathlib import Path; t=m.version('torch'); a=m.version('torchaudio'); r=Path(m.distribution('torch').locate_file('torch')); ar=Path(m.distribution('torchaudio').locate_file('torchaudio')); ok='+cu' in t and t.split('+')[0]==a.split('+')[0] and any(p.is_file() and p.stat().st_size>1024 for p in r.glob('_C*.pyd')) and all((r/'lib'/n).is_file() and (r/'lib'/n).stat().st_size>1024 for n in ('torch_cuda.dll','c10_cuda.dll')) and any(p.is_file() and p.stat().st_size>1024 for p in (ar/'lib').glob('*.pyd')); sys.exit(0 if ok else 1)" 2>nul
 if errorlevel 1 (
     "%VENV_PY%" -m pip install --upgrade torch torchaudio --index-url https://download.pytorch.org/whl/cu126
@@ -202,13 +203,13 @@ rem once here populates __pycache__, reducing the later import to a few seconds.
 echo Preparing PyTorch for faster Silero startup ^(one-time cache warm-up^)...
 "%VENV_PY%" -c "import torch; print('PyTorch cache ready (' + torch.__version__ + ')')"
 if errorlevel 1 echo WARNING: PyTorch cache warm-up failed - first Silero startup may take longer.
-"%VENV_PY%" -m pip install silero omegaconf
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% silero omegaconf
 if errorlevel 1 goto :warn_partial
-"%VENV_PY%" -m pip install silero-vad==6.3
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% --upgrade-strategy only-if-needed silero-vad
 if errorlevel 1 echo WARNING: Silero VAD v6.3 failed to install - VAD trimming will be unavailable.
 
 rem Silero via a separate REST service (SSML pauses, optional)
-"%VENV_PY%" -m pip install fastapi uvicorn num2words
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% fastapi uvicorn num2words
 if errorlevel 1 goto :warn_partial
 
 rem silero-stress - the ONLY accentuation model (context-aware stress, ~0.5 s per chapter chunk on CPU).
@@ -219,7 +220,7 @@ if errorlevel 1 echo WARNING: silero-stress failed to install - there will be no
 rem faster-whisper - speech recognition (ASR) for checking finished chapters (_app\tools\audio_verify.py: coverage/WER/CER).
 rem Dev/QA tool only: the app does not import it, so it is not packed into the .exe. Optional: a failure is not fatal.
 rem The recognition model itself is downloaded from Hugging Face on first use, not here.
-"%VENV_PY%" -m pip install faster-whisper "av>=11,<16"
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% faster-whisper "av>=11,<16"
 if errorlevel 1 echo WARNING: faster-whisper failed to install - audio checks by speech recognition will be unavailable.
 
 rem Leftovers of the removed RUAccent / ruaccent-predictor engines: drop them so they cannot bloat the .exe.
@@ -228,12 +229,12 @@ if exist "%~dp0ruaccent_predictor_pkg" rmdir /s /q "%~dp0ruaccent_predictor_pkg"
 
 rem Grammar gate (case/number stress homographs): slovnet morphology tagger + 29 MB of models. Optional:
 rem if anything here fails the gate stays off and the rest of the pipeline is unaffected.
-"%VENV_PY%" -m pip install slovnet navec razdel
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% slovnet navec razdel
 "%VENV_PY%" _app\fb2_reader.py fetch-models
 if errorlevel 1 echo WARNING: grammar models were not downloaded - the grammar gate stays off ^(and the .exe will not contain them^) until you run install.bat again.
 
 rem PyInstaller - builds the single-file .exe at the end of this script.
-"%VENV_PY%" -m pip install pyinstaller
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% pyinstaller
 if errorlevel 1 echo WARNING: pyinstaller failed to install - the .exe build step below will be skipped.
 
 rem pymorphy3 - Russian morphology analyzer, used to pick the correct
@@ -242,7 +243,7 @@ rem grammatical case ("??????" - genitive singular vs nominative plural,
 rem etc. - see resolve_case_ambiguous_nouns in fb2_reader.py). Optional:
 rem if it fails to install, that specific feature is silently skipped and
 rem everything else keeps working as before.
-"%VENV_PY%" -m pip install pymorphy3 pymorphy3-dicts-ru
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% pymorphy3 pymorphy3-dicts-ru
 if errorlevel 1 echo WARNING: pymorphy3 failed to install - context-based stress for a few case-ambiguous words (e.g. "??????") will be less accurate.
 
 rem dashscope - client library for Qwen3-TTS (Alibaba's cloud TTS API,
@@ -250,14 +251,14 @@ rem "qwen_tts" mode). Optional: only needed if you actually use that mode;
 rem if it fails to install, the other TTS modes (Silero, Yandex, etc.) are
 rem unaffected - qwen_tts mode will just show a clear error until it's
 rem installed.
-"%VENV_PY%" -m pip install dashscope
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% dashscope
 if errorlevel 1 echo WARNING: dashscope failed to install - the "Qwen3-TTS" mode will not work until it is installed manually.
 
 rem gradio_client - talks to a locally running Qwen3-TTS Gradio server
 rem ("qwen_tts_local" mode) - no cloud account/card needed, runs on your own
 rem GPU via a separately installed server (e.g. through Pinokio). Optional,
 rem same as dashscope above.
-"%VENV_PY%" -m pip install gradio_client
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% gradio_client
 if errorlevel 1 echo WARNING: gradio_client failed to install - the "Qwen3-TTS (????????)" mode will not work until it is installed manually.
 
 rem Some of the packages above can pull in an older version of click
@@ -266,10 +267,10 @@ rem sometimes prints a warning about this: "dependency resolver does
 rem not... conflicts". That by itself is NOT an error (everything still
 rem installs and the program works) - but we pin a compatible version
 rem explicitly so the warning stops appearing, just in case.
-"%VENV_PY%" -m pip install "click>=8.4.2" --quiet
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% "click>=8.4.2" --quiet
 
 rem Google TTS and system TTS (optional modes)
-"%VENV_PY%" -m pip install gTTS pyttsx3 pydub
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% gTTS pyttsx3 pydub
 if errorlevel 1 goto :warn_partial
 
 "%VENV_PY%" -m pip check >nul
@@ -278,7 +279,7 @@ if errorlevel 1 echo WARNING: dependency check found conflicts in the main envir
 rem Piper TTS (optional mode) - small/fast local CPU voices, no cloning.
 rem Voice files (.onnx) are downloaded on first use into piper_voices/
 rem (see .gitignore) - not needed here, just the engine itself.
-"%VENV_PY%" -m pip install piper-tts
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% piper-tts
 if errorlevel 1 (
     echo WARNING: piper-tts failed to install - the "Piper" mode will not be
     echo available, everything else still works. You can try running
@@ -296,7 +297,7 @@ rem source and fail (needs a C/C++ compiler that most computers do not
 rem have). "pygame-ce" is a community-maintained drop-in replacement
 rem (same "import pygame" in code) that tends to publish wheels for new
 rem Python versions faster - we try it automatically as a fallback.
-"%VENV_PY%" -m pip install pygame --only-binary :all: --quiet
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% pygame --only-binary :all: --quiet
 if not errorlevel 1 (
     "%VENV_PY%" -c "import pygame"
     if not errorlevel 1 goto :pygame_ok
@@ -305,7 +306,7 @@ if not errorlevel 1 (
 echo Plain "pygame" has no ready-made package for this Python version -
 echo trying "pygame-ce" instead ^(same thing, different distribution^)...
 "%VENV_PY%" -m pip uninstall pygame -y --quiet >nul 2>nul
-"%VENV_PY%" -m pip install pygame-ce --only-binary :all: --quiet
+"%VENV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% pygame-ce --only-binary :all: --quiet
 if errorlevel 1 goto :warn_pygame
 "%VENV_PY%" -c "import pygame"
 if errorlevel 1 goto :warn_pygame
@@ -419,15 +420,15 @@ echo Installing CosyVoice dependencies - each package is installed
 echo separately on purpose, so that one failure does not block the rest.
 echo.
 
-"%CV_PY%" -m pip install fastapi
+"%CV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% fastapi
 if errorlevel 1 echo WARNING: fastapi failed to install.
-"%CV_PY%" -m pip install uvicorn
+"%CV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% uvicorn
 if errorlevel 1 echo WARNING: uvicorn failed to install.
-"%CV_PY%" -m pip install python-multipart
+"%CV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% python-multipart
 if errorlevel 1 echo WARNING: python-multipart failed to install.
-"%CV_PY%" -m pip install soundfile
+"%CV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% soundfile
 if errorlevel 1 echo WARNING: soundfile failed to install.
-"%CV_PY%" -m pip install num2words
+"%CV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% num2words
 if errorlevel 1 echo WARNING: num2words failed to install - numbers in text may be read incorrectly or skipped.
 
 echo Installing torch/torchaudio ^(this is the big one, GB-sized^)...
@@ -464,15 +465,15 @@ if errorlevel 1 (
 )
 
 if "!CV_PINNED!"=="1" (
-"%CV_PY%" -m pip install "numpy>=2.0,<2.6"
+"%CV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% --upgrade-strategy only-if-needed "numpy>=2.0,<2.6"
     if errorlevel 1 echo WARNING: numpy failed to install.
 ) else (
-    "%CV_PY%" -m pip install "numpy>=2.0,<2.6"
+    "%CV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% --upgrade-strategy only-if-needed "numpy>=2.0,<2.6"
     if errorlevel 1 echo WARNING: numpy failed to install.
 )
 
 echo Installing only the ESpeech/F5 inference runtime packages...
-"%CV_PY%" -m pip install librosa pydub pypinyin rjieba torchdiffeq vocos "x-transformers==2.11.24" tqdm huggingface_hub num2words
+"%CV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% --upgrade-strategy only-if-needed librosa pydub pypinyin rjieba torchdiffeq vocos "x-transformers==2.11.24" tqdm huggingface_hub num2words
 if errorlevel 1 echo WARNING: one or more ESpeech inference packages failed to install.
 
 rem ASR is only needed to transcribe voice references that do not provide a
@@ -546,12 +547,12 @@ rem separate ~2 GB model; keep it opt-in for ESpeech-only installations.
 if "%AUDIOBOOK_INSTALL_XTTS%"=="1" (
 echo.
 echo Installing optional coqui-tts ^(XTTS-v2 fallback^)...
-"%CV_PY%" -m pip install coqui-tts
+"%CV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% "coqui-tts==0.28.0"
 if errorlevel 1 (
     echo WARNING: coqui-tts failed to install - voice cloning mode will not
     echo work. You can try running install.bat again.
 ) else (
-    rem coqui-tts 0.27.5 itself requires transformers>=4.57 (see its
+    rem coqui-tts currently requires transformers>=4.57 (see its
     rem pyproject.toml) - but the newest transformers available at
     rem install time can be even newer and has, in practice, removed
     rem internals that XTTS's own code still imports (e.g. "cannot import
@@ -562,8 +563,10 @@ if errorlevel 1 (
     rem also needs). Pin to the 4.57.x line specifically - new enough to
     rem have is_torchcodec_available, old enough to still have
     rem isin_mps_friendly.
-    "%CV_PY%" -m pip install "transformers>=4.57,<4.58"
+    "%CV_PY%" -m pip install --upgrade-strategy only-if-needed "transformers>=4.57,<4.58"
     if errorlevel 1 echo WARNING: could not pin transformers to the 4.57.x line - XTTS may fail to load.
+    "%CV_PY%" -m pip install --upgrade-strategy only-if-needed "huggingface-hub==0.36.2" "rich<14.0"
+    if errorlevel 1 echo WARNING: could not pin Hugging Face Hub/Rich to the XTTS-compatible versions.
     rem NOTE: an earlier version of this script re-pinned torch back to
     rem 2.3.1+cu121 here "just in case" - that was backwards and actively
     rem broke things: coqui-tts's "transformers" dependency refuses to use
@@ -588,7 +591,7 @@ if errorlevel 1 (
     rem was trained on. Not fatal if this fails to install - the service
     rem just synthesizes without stress marks in that case.
     echo Installing ruaccent ^(Russian stress marking, improves pronunciation^)...
-    "%CV_PY%" -m pip install ruaccent
+    "%CV_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% ruaccent
     if errorlevel 1 echo WARNING: ruaccent failed to install - Russian stress placement may be less accurate.
 
     if not exist "%LOCALAPPDATA%\tts\tts_models--multilingual--multi-dataset--xtts_v2\model.pth" (
@@ -709,8 +712,8 @@ if errorlevel 1 (
     echo WARNING: some CosyVoice3 dependencies failed to install - this
     echo engine may not work. You can try running install.bat again.
 ) else (
-    "%CV3_PY%" -m pip install num2words huggingface_hub
-    "%CV3_PY%" -m pip install silero-vad==6.3
+    "%CV3_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% num2words huggingface_hub
+    "%CV3_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% --upgrade-strategy only-if-needed silero-vad
     if errorlevel 1 echo WARNING: Silero VAD v6.3 failed to install in the ASR environment - ASR repair will run without VAD hints.
     copy /Y "cosyvoice3_rest_service.py" "CosyVoice3\cosyvoice3_rest_service.py" >nul
     "%CV3_PY%" -m pip check >nul
@@ -789,8 +792,7 @@ if not exist "%~dp0.venv_voxcpm\Scripts\python.exe" (
 if exist "%~dp0.venv_voxcpm\Scripts\python.exe" (
     set "VOX_PY=%~dp0.venv_voxcpm\Scripts\python.exe"
     "!VOX_PY!" -m pip install wheel --quiet
-    "!VOX_PY!" -c "from importlib.metadata import version; [version(p) for p in ('voxcpm','fastapi','uvicorn','soundfile')]" >nul 2>nul
-    if errorlevel 1 "!VOX_PY!" -m pip install voxcpm fastapi uvicorn soundfile
+    "!VOX_PY!" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% voxcpm fastapi uvicorn soundfile
     "!VOX_PY!" -c "import importlib.metadata as m,sys; from pathlib import Path; t=m.version('torch'); a=m.version('torchaudio'); r=Path(m.distribution('torch').locate_file('torch')); ar=Path(m.distribution('torchaudio').locate_file('torchaudio')); ok=t=='2.11.0+cu126' and a==t and all((r/'lib'/n).is_file() and (r/'lib'/n).stat().st_size>1024 for n in ('torch_cuda.dll','c10_cuda.dll')) and any(p.is_file() and p.stat().st_size>1024 for p in r.glob('_C*.pyd')) and any(p.is_file() and p.stat().st_size>1024 for p in (ar/'lib').glob('*.pyd')); sys.exit(0 if ok else 1)" >nul 2>nul
     if errorlevel 1 "!VOX_PY!" -m pip install --no-deps torch==2.11.0+cu126 torchaudio==2.11.0+cu126 --index-url https://download.pytorch.org/whl/cu126
     "!VOX_PY!" -c "from importlib.metadata import version; [version(p) for p in ('voxcpm','fastapi','uvicorn','soundfile')]; print('VoxCPM2 package metadata is ready')"
@@ -811,10 +813,7 @@ if not exist "%~dp0.venv_kokoro\Scripts\python.exe" (
 if exist "%~dp0.venv_kokoro\Scripts\python.exe" (
     set "KOKORO_PY=%~dp0.venv_kokoro\Scripts\python.exe"
     if not defined AUDIOBOOK_INSTALL_KOKORO_ONLY "!KOKORO_PY!" -m pip install wheel --quiet
-    if not defined AUDIOBOOK_INSTALL_KOKORO_ONLY (
-        "!KOKORO_PY!" -c "from importlib.metadata import version; [version(p) for p in ('kokoro','ruaccent','huggingface-hub','fastapi','uvicorn','soundfile')]" >nul 2>nul
-        if errorlevel 1 "!KOKORO_PY!" -m pip install kokoro ruaccent huggingface_hub fastapi uvicorn soundfile
-    )
+    if not defined AUDIOBOOK_INSTALL_KOKORO_ONLY "!KOKORO_PY!" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% --upgrade-strategy only-if-needed kokoro ruaccent huggingface_hub fastapi uvicorn soundfile
     "!KOKORO_PY!" -c "import sys,onnxruntime as ort; sys.exit(0 if 'CUDAExecutionProvider' in ort.get_available_providers() else 1)" >nul 2>nul
     if errorlevel 1 (
         rem Replace CPU-only ONNX Runtime with its CUDA 12.x build.
@@ -850,8 +849,34 @@ if not exist "%CV_PY%" (
 if errorlevel 1 exit /b 1
 "%CV_PY%" _app\tools\patch_f5_inference.py
 if errorlevel 1 exit /b 1
+if not exist "_app\CosyVoice\pretrained_models\f5-tts-russian" mkdir "_app\CosyVoice\pretrained_models\f5-tts-russian"
+set "HF_HUB_DISABLE_XET=1"
+"%CV_PY%" -c "from huggingface_hub import hf_hub_download; hf_hub_download(repo_id='hotstone228/F5-TTS-Russian', filename='model_last.safetensors', local_dir='_app/CosyVoice/pretrained_models/f5-tts-russian'); hf_hub_download(repo_id='hotstone228/F5-TTS-Russian', filename='vocab.txt', local_dir='_app/CosyVoice/pretrained_models/f5-tts-russian')"
+if errorlevel 1 exit /b 1
 "%CV_PY%" -c "import importlib.metadata as m; import torch, torchaudio; print('F5-TTS',m.version('f5-tts'),'| Torch',torch.__version__,'| Torchaudio',torchaudio.__version__,'| CUDA',torch.cuda.is_available())"
 if errorlevel 1 exit /b 1
+exit /b 0
+
+:xtts_only
+rem Repair/update only the optional XTTS runtime. Keep the existing CUDA
+rem Torch build intact and align Transformers with coqui-tts compatibility.
+set "CV_PY=%~dp0.venv_cosyvoice\Scripts\python.exe"
+if not exist "%CV_PY%" (
+    echo CosyVoice/ESpeech environment is missing. Run install.bat first.
+    exit /b 1
+)
+"%CV_PY%" -m pip install --no-deps "coqui-tts==0.28.0"
+if errorlevel 1 exit /b 1
+"%CV_PY%" -m pip install --upgrade-strategy only-if-needed "transformers>=4.57,<4.58" "huggingface-hub==0.36.2" "rich<14.0"
+if errorlevel 1 exit /b 1
+"%CV_PY%" -m pip uninstall -y kernels >nul 2>nul
+"%CV_PY%" -c "import torch, transformers; from TTS.api import TTS; print('XTTS runtime ready | Transformers',transformers.__version__,'| CUDA',torch.cuda.is_available())"
+if errorlevel 1 exit /b 1
+if not exist "%LOCALAPPDATA%\tts\tts_models--multilingual--multi-dataset--xtts_v2\model.pth" (
+    set "COQUI_TOS_AGREED=1"
+    "%CV_PY%" -c "import os; os.environ['COQUI_TOS_AGREED']='1'; from TTS.api import TTS; TTS('tts_models/multilingual/multi-dataset/xtts_v2')"
+    if errorlevel 1 exit /b 1
+)
 exit /b 0
 
 :qwen_only
@@ -861,7 +886,7 @@ if not exist "%~dp0.venv_qwen\Scripts\python.exe" exit /b 1
 set "QWEN_PY=%~dp0.venv_qwen\Scripts\python.exe"
 "%QWEN_PY%" -m pip install torch==2.7.0 torchaudio==2.7.0 --index-url https://download.pytorch.org/whl/cu128
 if errorlevel 1 exit /b 1
-"%QWEN_PY%" -m pip install qwen-tts==0.1.1 transformers==4.57.3 accelerate==1.12.0 fastapi uvicorn soundfile
+"%QWEN_PY%" -m pip install --upgrade-strategy only-if-needed qwen-tts==0.1.1 transformers==4.57.3 accelerate==1.12.0 %AUDIOBOOK_PIP_UPGRADE_FLAG% fastapi uvicorn soundfile
 if errorlevel 1 exit /b 1
 "%QWEN_PY%" _app\tools\install_qwen_models.py
 if errorlevel 1 exit /b 1
@@ -935,7 +960,7 @@ if not defined SUP_PY (
     )
     if "!SUP_GPU!"=="1" (
         set "SUP_BACKEND=cuda"
-        "!SUP_PY!" -m pip install "numpy==1.26.4" soundfile huggingface_hub fastapi uvicorn "onnxruntime-gpu==1.20.2"
+        "!SUP_PY!" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% --upgrade-strategy only-if-needed "numpy==1.26.4" soundfile huggingface_hub fastapi uvicorn "onnxruntime-gpu==1.20.2"
         if errorlevel 1 exit /b 1
         "!SUP_PY!" -c "import onnxruntime as ort; raise SystemExit(0 if 'CUDAExecutionProvider' in ort.get_available_providers() else 1)"
         if errorlevel 1 (
@@ -943,7 +968,7 @@ if not defined SUP_PY (
             exit /b 1
         )
     ) else (
-        "!SUP_PY!" -m pip install "numpy==1.26.4" soundfile huggingface_hub fastapi uvicorn "onnxruntime==1.20.2"
+        "!SUP_PY!" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% --upgrade-strategy only-if-needed "numpy==1.26.4" soundfile huggingface_hub fastapi uvicorn "onnxruntime==1.20.2"
         if errorlevel 1 exit /b 1
     )
 )
@@ -990,9 +1015,9 @@ if not exist "%TORCH_RUNTIME_PY%" (echo The base VoxCPM2 Torch runtime is requir
 if errorlevel 1 exit /b 1
 if not exist "%KITTEN_PY%" py -3.11 -m venv "%KITTEN_ENV%"
 if not exist "%KITTEN_PY%" exit /b 1
-"%KITTEN_PY%" -m pip install "kittenml==0.9.8" --no-deps
+"%KITTEN_PY%" -m pip install --upgrade-strategy only-if-needed kittenml==0.9.9 --no-deps
 if errorlevel 1 exit /b 1
-"%KITTEN_PY%" -m pip install "huggingface-hub==0.36.2" soundfile phonemizer espeakng-loader numpy scipy fastapi uvicorn kitten-text-processing "misaki>=0.9.4" "spacy>=3.8" num2words onnxruntime diffusers omegaconf hydra-core s3tokenizer resemble-perth pyloudnorm brotli einops librosa safetensors
+"%KITTEN_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% --upgrade-strategy only-if-needed "huggingface-hub==0.36.2" soundfile phonemizer espeakng-loader numpy scipy fastapi uvicorn kitten-text-processing "misaki>=0.9.4" "spacy>=3.8" num2words onnxruntime diffusers omegaconf hydra-core s3tokenizer resemble-perth pyloudnorm brotli einops librosa safetensors
 if errorlevel 1 exit /b 1
 "%KITTEN_PY%" -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='KittenML/kitten-tts-2-mini', revision='8e89ae2a718ee4bb893c67d67657e520e6112faf', local_dir='kitten_tts_2_mini_models')"
 if errorlevel 1 exit /b 1
@@ -1007,7 +1032,7 @@ if not exist "%QWEN_RU_PY%" py -3.11 -m venv "%QWEN_RU_ENV%"
 if not exist "%QWEN_RU_PY%" exit /b 1
 "%QWEN_RU_PY%" -m pip install "qwen-tts==0.1.1" "transformers==4.57.3" "tokenizers==0.22.2" "huggingface-hub==0.36.2" "accelerate==1.12.0" "onnxruntime==1.22.0" --no-deps
 if errorlevel 1 exit /b 1
-"%QWEN_RU_PY%" -m pip install fastapi uvicorn soundfile numpy scipy librosa einops safetensors pydantic
+"%QWEN_RU_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% --upgrade-strategy only-if-needed fastapi uvicorn soundfile numpy scipy librosa einops safetensors pydantic
 if errorlevel 1 exit /b 1
 set "QWEN_TORCH_PY=%~dp0.venv_voxcpm\Scripts\python.exe"
 if not exist "%QWEN_TORCH_PY%" (echo Install the base VoxCPM2 Torch runtime first.& exit /b 1)

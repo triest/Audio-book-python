@@ -105,6 +105,83 @@ def compare(src, asr):
     }
 
 
+def review_issues(src, words, context_words=5):
+    """Build listen-first candidates from source/ASR alignment.
+
+    This is deliberately a review queue, not an automatic quality verdict:
+    Whisper can misrecognise names, numbers, and inflected forms. In
+    particular, ASR cannot verify Russian stress.
+    """
+    kept = [(norm(x.get("w", "")), x) for x in words if norm(x.get("w", ""))]
+    asr = [w for w, _ in kept]
+    sm = difflib.SequenceMatcher(None, src, asr, autojunk=False)
+    issues = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if j1 < len(kept):
+            t = float(kept[j1][1].get("s", 0.0))
+        elif kept:
+            t = float(kept[-1][1].get("e", 0.0))
+        else:
+            t = 0.0
+        before = " ".join(src[max(0, i1 - context_words):i1])
+        expected = " ".join(src[i1:i2])
+        after = " ".join(src[i2:i2 + context_words])
+        heard = " ".join(asr[j1:j2])
+        kind = {"delete": "Не распознано", "insert": "Лишнее в распознавании",
+                "replace": "Текст отличается"}.get(tag, "Проверить")
+        issues.append({"kind": kind, "time_s": round(t, 2), "before": before,
+                       "expected": expected, "heard": heard, "after": after})
+    return issues
+
+
+def write_review_html(path, report):
+    """Write a compact clickable listening queue for all checked chapters."""
+    import html
+    rows = []
+    summaries = []
+    for chapter, data in report.items():
+        wav_name = data.get("audio", "")
+        health = data.get("audio_health")
+        if health:
+            flags = ", ".join(health.get("flags", [])) or "—"
+            summaries.append(
+                f"<tr><td>{html.escape(chapter)}</td><td>{health['duration_s']:.1f} с</td>"
+                f"<td>{health['silence_share']:.1%}</td><td>{health['peak']:.3f}</td>"
+                f"<td>{health['clipped_samples']}</td><td>{html.escape(flags)}</td></tr>"
+            )
+        elif data.get("audio_error"):
+            summaries.append(f"<tr><td>{html.escape(chapter)}</td><td colspan=\"5\">"
+                             f"Ошибка чтения аудио: {html.escape(data['audio_error'])}</td></tr>")
+        for issue in data.get("issues", []):
+            t = float(issue.get("time_s", 0))
+            context = " ".join(x for x in (issue.get("before"), issue.get("expected"), issue.get("after")) if x)
+            rows.append(
+                "<tr>"
+                f"<td>{html.escape(chapter)}</td><td>{html.escape(issue.get('kind', ''))}</td>"
+                f"<td><button data-audio=\"{html.escape(wav_name, quote=True)}\" data-time=\"{t}\">"
+                f"{int(t // 60):02d}:{int(t % 60):02d}</button></td>"
+                f"<td>{html.escape(context)}</td><td>{html.escape(issue.get('heard') or '—')}</td></tr>"
+            )
+    body = "".join(rows) or '<tr><td colspan="5">Нет расхождений для проверки.</td></tr>'
+    summary_body = "".join(summaries) or '<tr><td colspan="6">Нет данных по аудио.</td></tr>'
+    doc = f'''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Проверка озвучки</title><style>
+body{{font:16px system-ui,sans-serif;max-width:1200px;margin:2rem auto;padding:0 1rem;color:#222}}
+table{{border-collapse:collapse;width:100%}}th,td{{border-bottom:1px solid #ddd;padding:.55rem;text-align:left;vertical-align:top}}
+button{{cursor:pointer;padding:.35rem .55rem}}audio{{width:min(100%,700px)}}.note{{color:#555}}
+</style><h1>Места для прослушивания</h1>
+<p class="note">Расхождения ASR — только подсказки: Whisper может ошибаться на именах, числах и формах слов. Отчёт не оценивает ударения. Ударения проверяются по аудио; автоматическая расстановка остаётся за silero-stress.</p>
+<h2>Состояние файлов</h2><table><thead><tr><th>Глава</th><th>Длительность</th><th>Тишина</th><th>Пик</th><th>Клиппинг</th><th>Сигналы для проверки</th></tr></thead><tbody>{summary_body}</tbody></table>
+<h2>Расхождения текста</h2>
+<audio id="player" controls preload="metadata"></audio>
+<table><thead><tr><th>Глава</th><th>Тип</th><th>Позиция</th><th>Ожидалось</th><th>Распознано</th></tr></thead><tbody>{body}</tbody></table>
+<script>const p=document.getElementById('player');document.querySelectorAll('button[data-audio]').forEach(b=>b.onclick=()=>{{const seek=()=>{{p.currentTime=Number(b.dataset.time);p.play();}};p.src='../'+b.dataset.audio;if(p.readyState>=1)seek();else p.onloadedmetadata=seek;}});</script>
+</html>'''
+    path.write_text(doc, encoding="utf-8")
+
+
 def source_words(title, text):
     import fb2_reader as f
     body = f.numbers_to_words_ru(f.strip_footnote_markers(text)) if hasattr(f, "strip_footnote_markers") else f.numbers_to_words_ru(text)
@@ -127,6 +204,55 @@ def load_16k(wav):
     elif sr != 16000:
         a = np.interp(np.arange(0, len(a) / sr, 1 / 16000), np.arange(len(a)) / sr, a).astype(np.float32)
     return a.astype(np.float32)
+
+
+def audio_health(wav, silence_threshold=0.005):
+    """Measure basic PCM health without changing the source audio."""
+    import numpy as np
+    with wave.open(str(wav), "rb") as src:
+        frames, rate, channels, width = src.getnframes(), src.getframerate(), src.getnchannels(), src.getsampwidth()
+        if frames <= 0 or rate <= 0:
+            raise ValueError("empty or invalid WAV")
+        raw = src.readframes(frames)
+    dtype = {1: np.uint8, 2: np.int16, 4: np.int32}.get(width)
+    if dtype is None:
+        raise ValueError(f"unsupported PCM sample width: {width}")
+    samples = np.frombuffer(raw, dtype=dtype).astype(np.float32)
+    if width == 1:
+        samples = (samples - 128.0) / 128.0
+    else:
+        samples /= float(2 ** (8 * width - 1))
+    if channels > 1:
+        samples = samples[:len(samples) // channels * channels].reshape(-1, channels).mean(axis=1)
+    if not len(samples):
+        raise ValueError("WAV contains no decodable samples")
+    hop = max(1, rate // 50)
+    frame_count = len(samples) // hop
+    if frame_count:
+        rms = np.sqrt(np.mean(samples[:frame_count * hop].reshape(frame_count, hop) ** 2, axis=1))
+        silent = rms < silence_threshold
+        longest, run = 0, 0
+        for value in silent:
+            run = run + 1 if value else 0
+            longest = max(longest, run)
+        silence_share = float(np.mean(silent))
+    else:
+        silence_share, longest = 0.0, 0
+    peak = float(np.max(np.abs(samples)))
+    clipped = int(np.count_nonzero(np.abs(samples) >= 0.999))
+    duration = len(samples) / float(rate)
+    flags = []
+    if peak < 0.005:
+        flags.append("почти нет звука")
+    if silence_share >= 0.8:
+        flags.append("много тишины")
+    if longest / 50 >= 30:
+        flags.append("длинная тишина")
+    if clipped / len(samples) >= 0.001:
+        flags.append("возможный клиппинг")
+    return {"duration_s": round(duration, 1), "silence_share": round(silence_share, 3),
+            "longest_silence_s": round(longest / 50, 2), "peak": round(peak, 4),
+            "clipped_samples": clipped, "flags": flags}
 
 
 def transcribe(wav, model_name, chunk_s=300):
@@ -200,6 +326,12 @@ def main():
             print(f"ch{n}: no {n + 1:03d}_*.wav in {out}")
             continue
         wav = wavs[0]
+        try:
+            health = audio_health(wav)
+        except Exception as exc:
+            print(f"ch{n}: invalid audio ({type(exc).__name__}: {exc})")
+            report[f"ch{n}"] = {"audio": wav.name, "audio_error": str(exc), "issues": []}
+            continue
         cache = asr_dir / f"ch{n}.json"
         if cache.exists() and not a.redo and cache.stat().st_mtime >= wav.stat().st_mtime:
             words = json.loads(cache.read_text(encoding="utf-8"))["words"]
@@ -209,6 +341,9 @@ def main():
             cache.write_text(json.dumps({"file": str(wav), "model": a.model, "words": words}, ensure_ascii=False), encoding="utf-8")
         kept = [(norm(x["w"]), x) for x in words if norm(x["w"])]
         m = compare(source_words(*chapters[n]), [k for k, _ in kept])
+        m["audio"] = wav.name
+        m["audio_health"] = health
+        m["issues"] = review_issues(source_words(*chapters[n]), words)
         hits = []
         for w in watch:
             for k, x in kept:
@@ -221,8 +356,11 @@ def main():
             m.setdefault("clips", []).append(clip.name)
         report[f"ch{n}"] = m
         cers.append(m["cer"])
-        print(f"ch{n}: coverage {m['coverage']}  WER {m['wer']}  CER {m['cer']}  loop {m['loop_ratio']}  "
+        print(f"ch{n}: {health['duration_s']}s  silence {health['silence_share']:.1%}  "
+              f"clipped {health['clipped_samples']}  coverage {m['coverage']}  WER {m['wer']}  CER {m['cer']}  loop {m['loop_ratio']}  "
               f"missing {len(m['missing_runs'])}  extra {len(m['extra_runs'])}  {'RESYNTH' if m['resynth'] else 'ok'}")
+        if health["flags"]:
+            print("   audio flags:", ", ".join(health["flags"]))
         for r in m["missing_runs"][:5]:
             print("   missing:", r)
         for r in m["extra_runs"][:5]:
@@ -230,9 +368,10 @@ def main():
         if watch:
             print("   watch:", ", ".join(f"{w}@{t:.0f}s" for w, t in hits[:12]) or "not found")
     (asr_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+    write_review_html(asr_dir / "review.html", report)
     if cers:
         print(f"\nchapters: {len(cers)}  median CER {statistics.median(cers):.4f}  (differences below ~0.01 are ASR noise)")
-        print(f"report: {asr_dir / 'report.json'}   clips: {asr_dir / 'clips'}")
+        print(f"report: {asr_dir / 'report.json'}   listen: {asr_dir / 'review.html'}")
         print("ASR does not judge stress - listen to the clips for that.")
 
 

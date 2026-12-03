@@ -21,7 +21,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from fb2_reader import (
     DEFAULT_ATTRIBUTION_MODEL, ATTRIBUTION_PROVIDERS, DEFAULT_ATTRIBUTION_PROVIDER,
-    TTS_MODES,
+    TTS_MODES, TTS_MODE_HINTS,
     YANDEX_VOICES,
     YANDEX_LIVETTS_ROLES,
     PIPER_VOICES,
@@ -88,6 +88,7 @@ from silero_config import (
 # бы более позднее изменение - поэтому ниже в _install_error_logging нужно
 # обращаться именно как gui_shared._log_file_open_failed.
 import gui_shared
+from gui_mode_capabilities import ModeCapabilities
 from gui_shared import (
     LOGS_DIR,
     LOG_FILE_PATH,
@@ -760,7 +761,7 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             mode in ("shtorm_voxcpm2", "supertonic3") and self.stress_engine_var.get() == "native"
         ):
             self.stress_engine_var.set("silero")
-        self.mode_desc.configure(text=TTS_MODES.get(mode, ""))
+        self.mode_desc.configure(text=TTS_MODE_HINTS.get(mode, TTS_MODES.get(mode, "")))
         self._update_mode_dependent_widgets()
         if mode in ("cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru"):
             self._on_cosyvoice_engine_changed()
@@ -788,18 +789,19 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
 
     def _update_mode_dependent_widgets(self):
         mode = self._current_mode()
-        model_service_mode = mode in ("cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru")
-        libra_mode = mode == "libra_tts"
-        supertonic3_mode = mode == "supertonic3"
-        silero_like = mode in ("silero", "silero_rest")
-        shtorm_stress_supported = mode == "shtorm_voxcpm2"
-        pauses_supported = mode in ("silero", "silero_rest", "cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru", "piper")
-        kitten_mode = mode == "kitten_mini"
-        qwen_ru_mode = mode == "qwen_ru_stress"
-        silero_stress_supported = silero_like or shtorm_stress_supported or supertonic3_mode or libra_mode or kitten_mode or qwen_ru_mode
-        kokoro_stress_supported = mode == "kokoro_ru"
-        stress_controls_supported = silero_stress_supported or kokoro_stress_supported
-        asr_repair_supported = mode == "silero_rest"
+        capabilities = ModeCapabilities.for_mode(mode)
+        model_service_mode = capabilities.model_service
+        libra_mode = capabilities.libra
+        supertonic3_mode = capabilities.supertonic3
+        silero_like = capabilities.silero
+        shtorm_stress_supported = capabilities.shtorm_reference
+        pauses_supported = capabilities.pauses
+        kitten_mode = capabilities.kitten_mini
+        qwen_ru_mode = capabilities.qwen_ru_stress
+        silero_stress_supported = capabilities.silero_stress
+        kokoro_stress_supported = capabilities.kokoro_stress
+        stress_controls_supported = capabilities.stress_controls
+        asr_repair_supported = capabilities.asr_repair
         self.model_combo.configure(state="readonly" if silero_like else "disabled")
         self.rest_url_entry.configure(state="normal" if mode == "silero_rest" else "disabled")
         self.auto_start_rest_check.configure(state="normal" if mode == "silero_rest" else "disabled")

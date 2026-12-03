@@ -29,7 +29,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-SERVICE_VERSION = "2026-11-30.2-supertonic3-stress-marks"
+SERVICE_VERSION = "2026-12-03.3-supertonic3-quote-normalization"
 PORT = int(os.environ.get("SUPERTONIC3_PORT", "5019"))
 MODEL_DIR = APP_ROOT / "supertonic3_models"
 app = FastAPI(title="Supertonic 3", version=SERVICE_VERSION)
@@ -106,6 +106,13 @@ def synthesize(body: SynthesizeRequest):
             lambda match: match.group(1) + "\u0301",
             body.text,
         )
+        # Supertonic's bundled Unicode table accepts the common curly quotes
+        # but omits low quotes used by FB2 exports (e.g. „…“). Normalize them
+        # so a single unsupported glyph cannot abort an otherwise valid chapter.
+        clean_text = clean_text.translate(str.maketrans({
+            "„": '"', "‟": '"', "‚": "'", "‛": "'",
+            "«": '"', "»": '"', "‹": "'", "›": "'",
+        }))
         wav, _duration = tts.synthesize(
             clean_text,
             voice_style=tts.get_voice_style(body.voice),

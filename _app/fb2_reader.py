@@ -165,23 +165,47 @@ TTS_MODES = {
     # The public mode name must expose the actual recommended engine.  The
     # detailed selector in the "Голоса CosyVoice" tab still lets the user
     # switch between ESpeech, F5, XTTS and the other compatible services.
-    "cosyvoice": "ESpeech RL-V2 / CosyVoice (локально, GPU, клонирование голоса)",
+    "cosyvoice": "ESpeech RL-V2 / CosyVoice (локально, GPU, рекомендуется для русского)",
+    "shtorm_voxcpm2": "Shtorm-VoxCPM2-RU (локально, GPU, клонирование, экспериментально)",
     "voxcpm2": "VoxCPM2 (локально, GPU, клонирование голоса)",
-    "shtorm_voxcpm2": "Shtorm-VoxCPM2-RU (локально, GPU, ударения)",
     "f5_tts": "F5-TTS (локально, GPU, клонирование голоса)",
-    "kokoro_ru": "Kokoro-RU (локально, быстро)",
-    "piper": "Piper (локально, CPU, быстро, без клонирования)",
+    "libra_tts": "Libra-TTS (локально, GPU, голосовой профиль; качество требует A/B)",
+    "supertonic3": "Supertonic 3 (локально, быстрый ONNX; качество требует A/B)",
+    "qwen_ru_stress": "Qwen Ru-Stress-CF (локально, русский, клонирование; экспериментально)",
+    "qwen_tts_local": "Qwen3-TTS (локально, GPU, без интернета/карты)",
+    "kokoro_ru": "Kokoro-RU (локально, быстро; качество глав ещё не оценено)",
+    "kitten_mini": "KittenTTS 2 Mini (локально, компактный русский голос; экспериментально)",
+    "piper": "Piper (локально, CPU, быстро, без клонирования; запасной)",
     "yandex": "Yandex SpeechKit (облако, платно, нужен API-ключ)",
     "yandex_livetts": "Yandex LiveTTS (облако, отдельный режим API v3)",
     "genvoice": "GenVoice (облако, API, оплата в рублях)",
     "qwen_tts": "Qwen3-TTS (облако DashScope, платно, нужен API-ключ)",
-    "qwen_tts_local": "Qwen3-TTS (локально, GPU, без интернета/карты)",
-    "qwen_ru_stress": "Qwen Ru-Stress-CF (локально, русский, клонирование голоса)",
-    "kitten_mini": "KittenTTS 2 Mini (локально, компактный русский голос)",
-    "libra_tts": "Libra-TTS (локально, GPU, 16 языков, отдельный голосовой профиль)",
-    "supertonic3": "Supertonic 3 (локально, быстрый ONNX, 31 язык)",
     "online": "Google TTS (нужен интернет)",
     "offline": "Системный TTS (pyttsx3, без интернета)",
+}
+
+# Короткие рекомендации в GUI. Оценки опираются на проектные A/B-проверки;
+# где прослушивания не было, подсказка явно говорит об экспериментальном статусе.
+TTS_MODE_HINTS = {
+    "silero": "Основной выбор для русской аудиокниги: эталон качества проекта, работает локально. Ударения улучшайте словарём и silero-stress.",
+    "silero_rest": "Тот же Silero через локальный сервис. Выбирайте, если нужны SSML-паузы или функции REST; качество сопоставимо с локальным Silero.",
+    "cosyvoice": "ESpeech RL-V2: рекомендуемый альтернативный голос, особенно если нужен профиль/клонирование. Подтверждённо хорошо работает на русском; сравнивайте с Silero на своей книге.",
+    "shtorm_voxcpm2": "Экспериментальный русский голос с явными ударениями и клонированием. Для стабильного тембра задайте чистый референс 5–15 секунд с точной расшифровкой.",
+    "voxcpm2": "Локальная модель с клонированием голоса. Нужен GPU и подходящий голосовой образец; качество длинной русской главы отдельно не подтверждено.",
+    "f5_tts": "Для клонирования голоса. Русский чекпоинт может ошибаться в омографах и не гарантирует соблюдение словарных ударений; для важного текста предпочтите Silero или ESpeech.",
+    "libra_tts": "Экспериментальный мультиязычный голос с профилем. Синтез на книжном фрагменте проверен, но A/B-прослушивание и следование ударениям не подтверждены.",
+    "supertonic3": "Быстрый локальный ONNX-движок. Есть адаптация ударений, но качество русского звучания и глав ещё нужно сравнить на слух с Silero.",
+    "qwen_ru_stress": "Экспериментальный локальный русский голос с поддержкой словарных ударений и клонирования. Выбирайте для пробы; качество главы требует оценки на слух.",
+    "qwen_tts_local": "Локальный Qwen3-TTS с GPU. Подходит для экспериментов с голосами и стилем без облачного API; качество русской длинной главы сравнивайте с Silero.",
+    "kokoro_ru": "Быстрый локальный резерв. Проверен короткий запрос, но естественность, ударения и качество длинной главы пока не подтверждены.",
+    "kitten_mini": "Компактный экспериментальный голос, нетребовательный к ресурсам. Перед книгой проверьте ударения и тембр на коротком фрагменте.",
+    "piper": "Лёгкий быстрый вариант для слабого компьютера и CPU. Русские ударения могут быть неточными; это запасной путь, не замена Silero по качеству.",
+    "yandex": "Облачный синтез. Выбирайте, если важны доступность сервиса и голоса SpeechKit; нужны API-ключ и оплата. Проверьте лимиты и ударения на фрагменте.",
+    "yandex_livetts": "Облачный режим Yandex API v3. Нужны доступ к API и ключ; удобен как отдельный облачный вариант, качество конкретного голоса оцените на своём тексте.",
+    "genvoice": "Облачный API с оплатой в рублях. Нужны рабочие API-ключ и voice_id; проверьте короткую пробу и лимит длины перед озвучкой книги.",
+    "qwen_tts": "Облачный Qwen3-TTS. Нужны API-ключ, доступ к DashScope и оплата; сначала проверьте выбранный голос на русском книжном фрагменте.",
+    "online": "Google TTS через интернет: простой резервный вариант без локальной модели. Доступность и качество русского голоса зависят от сети и выбранного голоса.",
+    "offline": "Системный голос Windows через SAPI: работает без интернета и отдельной модели, но естественность и русские ударения обычно уступают нейросетевым движкам.",
 }
 
 # Голоса Piper TTS — быстрый локальный CPU-движок без клонирования голоса
@@ -776,19 +800,69 @@ def synth_online(text: str, out_path: Path, lang="ru", desc: str = ""):
 
 
 def split_text(text: str, max_len: int):
+    """Split long text on the strongest available linguistic boundary.
+
+    Preserve paragraph breaks, keep sentences together when they fit, then
+    fall back to clause punctuation and finally word boundaries. A single
+    overlong token is kept intact rather than sliced into nonsense.
+    """
+    if max_len < 1:
+        raise ValueError("max_len must be positive")
     if len(text) <= max_len:
         return [text]
-    sentences = re.split(r"(?<=[.!?…])\s+", text)
-    chunks, cur = [], ""
-    for s in sentences:
-        if len(cur) + len(s) + 1 > max_len:
-            if cur:
-                chunks.append(cur.strip())
-            cur = s
+
+    def split_oversized(sentence):
+        if len(sentence) <= max_len:
+            return [sentence]
+        clauses = re.split(r"(?<=[,;:])\s+", sentence)
+        parts = []
+        for clause in clauses:
+            if len(clause) <= max_len:
+                parts.append(clause)
+            else:
+                parts.extend(pack_tokens(re.split(r"\s+", clause)))
+        return parts
+
+    def pack_tokens(tokens):
+        result, current = [], ""
+        for token in tokens:
+            token = token.strip()
+            if not token:
+                continue
+            if len(current) + len(token) + bool(current) <= max_len:
+                current = f"{current} {token}" if current else token
+            else:
+                if current:
+                    result.append(current)
+                # Do not split a single token (e.g. a long fictional name).
+                current = token
+        if current:
+            result.append(current)
+        return result
+
+    atoms = []
+    for paragraph_no, paragraph in enumerate(text.splitlines() or [text]):
+        paragraph = paragraph.strip()
+        if not paragraph:
+            continue
+        sentences = re.split(r"(?<=[.!?…])\s+", paragraph)
+        for sentence in sentences:
+            sentence = sentence.strip()
+            if sentence:
+                atoms.extend((part, paragraph_no) for part in split_oversized(sentence))
+
+    chunks, current, previous_paragraph = [], "", None
+    for atom, paragraph in atoms:
+        separator = "\n" if current and paragraph != previous_paragraph else " "
+        candidate = current + separator + atom if current else atom
+        if len(candidate) > max_len and current:
+            chunks.append(current)
+            current, separator = atom, " "
         else:
-            cur += " " + s
-    if cur:
-        chunks.append(cur.strip())
+            current = candidate
+        previous_paragraph = paragraph
+    if current:
+        chunks.append(current)
     return chunks
 
 
@@ -7126,6 +7200,33 @@ def run_cosyvoice(chapters, outdir: Path, start: int, voice: str, sample_rate: i
         pass
     shtorm_mode = str(health.get("model", "")).endswith("Shtorm-VoxCPM2-RU")
     espeech_mode = str(health.get("engine", "")).lower().startswith("espeech")
+    if shtorm_mode and not reference_audio:
+        raise RuntimeError(
+            "Shtorm-VoxCPM2-RU требует WAV-референс голоса 5–15 секунд; "
+            "укажите его в GUI или через --reference-audio и --reference-text."
+        )
+    # ESpeech (like the other F5-family engines) cannot synthesize without a
+    # real reference profile. Do this preflight before opening output files;
+    # otherwise every chunk fails and the chapter is filled with silence.
+    if espeech_mode:
+        available_voices = health.get("voices") or []
+        if not available_voices:
+            try:
+                available_voices = requests.get(f"{rest_url}/voices", timeout=5).json().get("voices") or []
+            except Exception:
+                available_voices = []
+        if not available_voices:
+            raise RuntimeError(
+                "ESpeech загружен, но не найден ни один голосовой профиль: проверьте "
+                "CosyVoice\\cosyvoice_voices.json и WAV-образец в CosyVoice\\voices. "
+                "Синтез не начат, чтобы не создавать главы из тишины."
+            )
+        if voice not in available_voices:
+            raise RuntimeError(
+                f"Голосовой профиль ESpeech {voice!r} не найден. Доступны: "
+                f"{', '.join(available_voices)}. Выберите существующий голос в GUI "
+                "или укажите его через --cosyvoice-voice."
+            )
     reference_audio = str(reference_audio or "").strip()
     reference_text = str(reference_text or "").strip()
     if reference_audio and not Path(reference_audio).is_file():
@@ -7280,6 +7381,9 @@ def run_cosyvoice(chapters, outdir: Path, start: int, voice: str, sample_rate: i
                  Path(reference_audio).stat().st_mtime_ns, reference_text)
                 if shtorm_mode and reference_audio else "unconditioned"
             ),
+            # Invalidate chapters from older runs where failed fragments were
+            # still fingerprinted and then silently skipped on the next run.
+            completion_policy="retry-chapter-after-any-failed-fragment-v1",
             dialogue_voices=",".join(dialogue_voices) if dialogue_voices else "",
             attribution=(attribution.get("provider", ""), attribution.get("model", "")) if attribution else "",
         )
@@ -7311,7 +7415,44 @@ def run_cosyvoice(chapters, outdir: Path, start: int, voice: str, sample_rate: i
                 if part_text.strip():
                     segments.append((part_text, pause_ms, group_voice))
 
+        if espeech_mode and len(segments) > 1:
+            # ESpeech RL-V2 can return empty audio for very short comma
+            # fragments (e.g. "И," or "во-первых,") even with a valid
+            # profile. Keep the punctuation in the text, but let the model
+            # see at least a little surrounding context in the same request.
+            merged_segments = []
+            seg_i = 0
+            min_espeech_chars = 22
+            while seg_i < len(segments):
+                part_text, pause_ms, group_voice = segments[seg_i]
+                seg_i += 1
+                while (
+                    len(part_text.strip()) < min_espeech_chars
+                    and pause_ms <= comma_break_ms
+                    and seg_i < len(segments)
+                    and segments[seg_i][2] == group_voice
+                    and len(part_text) + 1 + len(segments[seg_i][0]) <= max_len
+                ):
+                    next_text, next_pause_ms, _next_voice = segments[seg_i]
+                    part_text = f"{part_text.rstrip()} {next_text.lstrip()}"
+                    pause_ms = next_pause_ms
+                    seg_i += 1
+                if (
+                    len(part_text.strip()) < min_espeech_chars
+                    and merged_segments
+                    and merged_segments[-1][2] == group_voice
+                    and len(merged_segments[-1][0]) + 1 + len(part_text) <= max_len
+                ):
+                    previous_text, _previous_pause, previous_voice = merged_segments[-1]
+                    merged_segments[-1] = (
+                        f"{previous_text.rstrip()} {part_text.lstrip()}", pause_ms, previous_voice
+                    )
+                else:
+                    merged_segments.append((part_text, pause_ms, group_voice))
+            segments = merged_segments
+
         audio_parts = []
+        failures_before_chapter = failure_stats["failed_fragments"] + failure_stats["silent_fragments"]
         segs_total = len(segments) or 1
         if on_progress:
             on_progress(pos, total, 0, segs_total)
@@ -7349,7 +7490,17 @@ def run_cosyvoice(chapters, outdir: Path, start: int, voice: str, sample_rate: i
             pcm = (full_audio * 32767).astype(np.int16).tobytes()
             wf.writeframes(pcm)
 
-        _save_fingerprint(out_path, fingerprint)
+        failures_in_chapter = (
+            failure_stats["failed_fragments"] + failure_stats["silent_fragments"]
+            - failures_before_chapter
+        )
+        if failures_in_chapter:
+            print(
+                f"Глава {idx} сохранена с {failures_in_chapter} проблемными фрагментами, "
+                "но не отмечена завершённой: повторный запуск попробует её снова."
+            )
+        else:
+            _save_fingerprint(out_path, fingerprint)
 
         if play:
             print("  Проигрывание...")
@@ -8066,6 +8217,10 @@ def main():
                      help="макс. длина куска текста за один вызов CosyVoice, символов "
                           "(по умолчанию 400 — CosyVoice медленнее Silero, куски короче удобнее "
                           "для прогресса/повторов при сбое)")
+    ap.add_argument("--reference-audio", type=Path, default=None,
+                     help="WAV-референс голоса для Shtorm-VoxCPM2-RU через режим cosyvoice")
+    ap.add_argument("--reference-text", type=str, default="",
+                     help="точная расшифровка WAV-референса Shtorm")
     ap.add_argument("--piper-voice", type=str, default=PIPER_DEFAULT_VOICE,
                      choices=list(PIPER_VOICES.keys()),
                      help=f"голос Piper (по умолчанию {PIPER_DEFAULT_VOICE!r}) — режим piper")
@@ -8338,7 +8493,14 @@ def main():
                       paragraph_break_ms=args.paragraph_break_ms, comma_break_ms=args.comma_break_ms,
                       max_len=args.cosyvoice_max_len,
                       chapter_indices=chapter_indices, dialogue_voices=cosyvoice_dialogue_voices,
-                      attribution=attribution)
+                      attribution=attribution,
+                      stress_engine=args.stress_engine,
+                      strip_monosyllables=not args.keep_monosyllable_stress,
+                      stress_review=not args.no_stress_review,
+                      book_stress_overrides_path=book_manual_stress_overrides_path(args.book),
+                      reference_audio=(str(args.reference_audio.resolve())
+                                       if args.reference_audio else ""),
+                      reference_text=args.reference_text)
     elif args.mode == "piper":
         piper_dialogue_voices = [v.strip() for v in args.piper_dialogue_voices.split(",") if v.strip()] or None
         run_piper(chapters, args.outdir, args.start, args.piper_voice, args.play,

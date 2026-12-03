@@ -36,6 +36,7 @@ class InstallerWindow:
 
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.running = False
+        self.hidden_while_running = False
         self.supported = self.read_supported_models()
         self.vars = {
             key: tk.BooleanVar(value=MODEL_CHOICES[key][2])
@@ -129,7 +130,7 @@ class InstallerWindow:
             return
         self.running = True
         self.start_button.configure(state="disabled")
-        self.close_button.configure(state="disabled")
+        self.close_button.configure(state="normal", text="Свернуть")
         self.status.set("Установка выполняется…")
         selected = [key for key, value in self.vars.items() if value.get()]
         threading.Thread(target=self.run_installation, args=(selected,), daemon=True).start()
@@ -154,51 +155,56 @@ class InstallerWindow:
         return process.wait()
 
     def run_installation(self, selected: list[str]) -> None:
-        env = os.environ.copy()
-        env["AUDIOBOOK_INSTALLER_CONSOLE"] = "1"
-        env["AUDIOBOOK_INSTALLER_SELECTED"] = "1"
-        for name in (
-            "AUDIOBOOK_INSTALL_VOXCPM",
-            "AUDIOBOOK_INSTALL_KOKORO",
-            "AUDIOBOOK_INSTALL_COSYVOICE3",
-            "AUDIOBOOK_INSTALL_LLM",
-            "AUDIOBOOK_INSTALL_LLM_ONLY",
-            "AUDIOBOOK_INSTALL_KOKORO_ONLY",
-            "AUDIOBOOK_INSTALL_KITTEN_MINI",
-            "AUDIOBOOK_INSTALL_QWEN_RU_STRESS",
-        ):
-            env.pop(name, None)
-        if "voxcpm" in selected or "shtorm" in selected or "qwen-ru-stress" in selected or "kitten-mini" in selected:
-            env["AUDIOBOOK_INSTALL_VOXCPM"] = "1"
-        if "kokoro" in selected:
-            env["AUDIOBOOK_INSTALL_KOKORO"] = "1"
-        if "cosyvoice3" in selected:
-            env["AUDIOBOOK_INSTALL_COSYVOICE3"] = "1"
-        if "llm" in selected:
-            env["AUDIOBOOK_INSTALL_LLM"] = "1"
-        if "kitten-mini" in selected:
-            env["AUDIOBOOK_INSTALL_KITTEN_MINI"] = "1"
-        if "qwen-ru-stress" in selected:
-            env["AUDIOBOOK_INSTALL_QWEN_RU_STRESS"] = "1"
+        try:
+            env = os.environ.copy()
+            env["AUDIOBOOK_INSTALLER_CONSOLE"] = "1"
+            env["AUDIOBOOK_INSTALLER_SELECTED"] = "1"
+            env.setdefault("AUDIOBOOK_INSTALL_UPGRADE", "1")
+            for name in (
+                "AUDIOBOOK_INSTALL_VOXCPM",
+                "AUDIOBOOK_INSTALL_KOKORO",
+                "AUDIOBOOK_INSTALL_COSYVOICE3",
+                "AUDIOBOOK_INSTALL_LLM",
+                "AUDIOBOOK_INSTALL_LLM_ONLY",
+                "AUDIOBOOK_INSTALL_KOKORO_ONLY",
+                "AUDIOBOOK_INSTALL_KITTEN_MINI",
+                "AUDIOBOOK_INSTALL_QWEN_RU_STRESS",
+            ):
+                env.pop(name, None)
+            if "voxcpm" in selected or "shtorm" in selected or "qwen-ru-stress" in selected or "kitten-mini" in selected:
+                env["AUDIOBOOK_INSTALL_VOXCPM"] = "1"
+            if "kokoro" in selected:
+                env["AUDIOBOOK_INSTALL_KOKORO"] = "1"
+            if "cosyvoice3" in selected:
+                env["AUDIOBOOK_INSTALL_COSYVOICE3"] = "1"
+            if "llm" in selected:
+                env["AUDIOBOOK_INSTALL_LLM"] = "1"
+            if "kitten-mini" in selected:
+                env["AUDIOBOOK_INSTALL_KITTEN_MINI"] = "1"
+            if "qwen-ru-stress" in selected:
+                env["AUDIOBOOK_INSTALL_QWEN_RU_STRESS"] = "1"
 
-        steps: list[tuple[list[str], str]] = [(["install.bat", "--console"], "Основная установка")]
-        for key, arg, label in (
-            ("libra", "libra", "Libra-TTS"),
-            ("shtorm", "voxcpm-shtorm", "Shtorm VoxCPM2-RU"),
-            ("supertonic", "supertonic", "Supertonic 3"),
-            ("qwen", "qwen", "Qwen3-TTS"),
-            ("qwen-ru-stress", "qwen-ru-stress", "Qwen Ru-Stress-CF"),
-            ("kitten-mini", "kitten-mini", "KittenTTS 2 Mini"),
-        ):
-            if key in selected:
-                steps.append((["install.bat", arg], label))
+            steps: list[tuple[list[str], str]] = [(["install.bat", "--console"], "Основная установка")]
+            for key, arg, label in (
+                ("libra", "libra", "Libra-TTS"),
+                ("shtorm", "voxcpm-shtorm", "Shtorm VoxCPM2-RU"),
+                ("supertonic", "supertonic", "Supertonic 3"),
+                ("qwen", "qwen", "Qwen3-TTS"),
+                ("qwen-ru-stress", "qwen-ru-stress", "Qwen Ru-Stress-CF"),
+                ("kitten-mini", "kitten-mini", "KittenTTS 2 Mini"),
+            ):
+                if key in selected:
+                    steps.append((["install.bat", arg], label))
 
-        for args, title in steps:
-            result = self.run_command(args, env, title)
-            if result != 0:
-                self.events.put(("done", (False, f"Ошибка в шаге «{title}» (код {result}).")))
-                return
-        self.events.put(("done", (True, "Установка успешно завершена.")))
+            for args, title in steps:
+                result = self.run_command(args, env, title)
+                if result != 0:
+                    self.events.put(("done", (False, f"Ошибка в шаге «{title}» (код {result}).")))
+                    return
+            self.events.put(("done", (True, "Установка успешно завершена.")))
+        except Exception as exc:  # noqa: BLE001
+            self.events.put(("log", f"\nОшибка установщика: {type(exc).__name__}: {exc}\n"))
+            self.events.put(("done", (False, "Установщик завершился с ошибкой. Подробности — в журнале выше.")))
 
     def poll_events(self) -> None:
         try:
@@ -210,8 +216,11 @@ class InstallerWindow:
                     success, message = value  # type: ignore[misc]
                     self.running = False
                     self.start_button.configure(state="normal")
-                    self.close_button.configure(state="normal")
+                    self.close_button.configure(state="normal", text="Закрыть")
                     self.status.set(message)
+                    if self.hidden_while_running:
+                        self.root.destroy()
+                        return
                     (messagebox.showinfo if success else messagebox.showerror)("Установка", message, parent=self.root)
         except queue.Empty:
             pass
@@ -219,11 +228,8 @@ class InstallerWindow:
 
     def close(self) -> None:
         if self.running:
-            messagebox.showinfo(
-                "Установка выполняется",
-                "Дождитесь завершения текущего шага установки.",
-                parent=self.root,
-            )
+            self.hidden_while_running = True
+            self.root.withdraw()
             return
         self.root.destroy()
 

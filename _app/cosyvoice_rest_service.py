@@ -109,7 +109,7 @@ app = FastAPI()
 # продолжал бы обслуживать запросы своим старым кодом сколько угодно долго
 # после того, как программу обновили - новые эндпоинты/исправления просто
 # не были бы видны, пока пользователь вручную не перезапустит компьютер.
-SERVICE_VERSION = "2026-11-18.13-espeech-wav-loader"
+SERVICE_VERSION = "2026-12-03.14-xtts-soundfile-wave-loader"
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -409,13 +409,61 @@ def _load_espeech_model():
 
 def _load_xtts_model():
     global cosyvoice_model, synth_sample_rate
+    # XTTS reads its reference WAV through torchaudio.load(). Recent
+    # torchaudio versions route that call through TorchCodec, whose Windows
+    # DLL can be missing or incompatible even though the reference is a
+    # standard WAV and soundfile is already part of this environment. Keep
+    # the workaround local to XTTS and decode WAV references with libsndfile.
+    import torchaudio
+
+    original_torchaudio_load = torchaudio.load
+
+    def _load_xtts_wav(uri, frame_offset=0, num_frames=-1, normalize=True,
+                       channels_first=True, format=None, buffer_size=4096,
+                       backend=None):
+        if not isinstance(uri, (str, os.PathLike)) or Path(uri).suffix.lower() != ".wav":
+            return original_torchaudio_load(
+                uri, frame_offset=frame_offset, num_frames=num_frames,
+                normalize=normalize, channels_first=channels_first,
+                format=format, buffer_size=buffer_size, backend=backend,
+            )
+        try:
+            audio, sample_rate = sf.read(str(uri), dtype="float32", always_2d=True)
+            audio = audio[max(0, int(frame_offset)):]
+            if int(num_frames) >= 0:
+                audio = audio[:int(num_frames)]
+            if channels_first:
+                audio = audio.T.copy()
+            else:
+                audio = audio.copy()
+            return torch.from_numpy(audio), int(sample_rate)
+        except Exception:
+            logger.warning("Не удалось прочитать WAV-образец XTTS через soundfile; "
+                           "перехожу к torchaudio:\n" + traceback.format_exc())
+            return original_torchaudio_load(
+                uri, frame_offset=frame_offset, num_frames=num_frames,
+                normalize=normalize, channels_first=channels_first,
+                format=format, buffer_size=buffer_size, backend=backend,
+            )
+
+    torchaudio.load = _load_xtts_wav
     from TTS.api import TTS
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     logger.info(f"Загружаю модель XTTS-v2 ({XTTS_MODEL_NAME}) на устройство {device} ... "
                 "при первом запуске модель (~2 ГБ) скачивается один раз, это может занять "
                 "несколько минут.")
-    cosyvoice_model = TTS(XTTS_MODEL_NAME).to(device)
+    local_app_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    cached_xtts_dir = local_app_data / "tts" / "tts_models--multilingual--multi-dataset--xtts_v2"
+    cached_model = cached_xtts_dir / "model.pth"
+    cached_config = cached_xtts_dir / "config.json"
+    if cached_model.is_file() and cached_config.is_file():
+        logger.info(f"Использую локально закэшированные веса XTTS-v2: {cached_xtts_dir}")
+        cosyvoice_model = TTS(
+            model_path=str(cached_model), config_path=str(cached_config), progress_bar=False
+        ).to(device)
+    else:
+        cosyvoice_model = TTS(XTTS_MODEL_NAME).to(device)
     try:
         synth_sample_rate = int(cosyvoice_model.synthesizer.output_sample_rate)
     except Exception:

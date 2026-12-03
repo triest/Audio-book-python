@@ -61,7 +61,7 @@ LOG_FILE_MAX_BYTES = 2_000_000  # ~2 МБ — после этого старый
 # версией, сама перезапускает его - иначе после обновления файлов сервис
 # продолжал бы молча работать со старым кодом, пока пользователь не
 # перезапустит компьютер вручную (именно так сломалось удаление голосов).
-COSYVOICE_EXPECTED_SERVICE_VERSION = "2026-11-18.13-espeech-wav-loader"
+COSYVOICE_EXPECTED_SERVICE_VERSION = "2026-12-03.14-xtts-soundfile-wave-loader"
 
 # Движки синтеза, которые умеет запускать cosyvoice_rest_service.py (см. его
 # ENGINE/TTS_ENGINE) - код (ключ словаря) идёт в переменную окружения
@@ -102,7 +102,7 @@ KOKORO_DEFAULT_REST_URL = "http://localhost:5015"
 KOKORO_EXPECTED_SERVICE_VERSION = "2026-11-18.7-kokoro-init-progress"
 QWEN_EXPECTED_SERVICE_VERSION = "2026-11-22.2-restrained-prosody"
 LIBRA_EXPECTED_SERVICE_VERSION = "2026-11-29.4-libra-cpu-fallback"
-SUPERTONIC3_EXPECTED_SERVICE_VERSION = "2026-11-30.2-supertonic3-stress-marks"
+SUPERTONIC3_EXPECTED_SERVICE_VERSION = "2026-12-03.3-supertonic3-quote-normalization"
 QWEN_RU_STRESS_EXPECTED_SERVICE_VERSION = "2026-12-01.4-ru-stress-short-audio-retry-cpu-fallback"
 KITTEN_MINI_EXPECTED_SERVICE_VERSION = "2026-12-01.2-ipa-stress-cpu-fallback"
 

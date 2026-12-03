@@ -879,9 +879,19 @@ class ServiceManagementMixin:
                  if (root / venv_name / "Scripts" / "python.exe").exists()),
                 app_root / venv_name / "Scripts" / "python.exe",
             )
-            service_path = app_root / script_name
+            service_candidates = (
+                app_root / script_name,
+                app_root / "_app" / script_name,
+                app_root.parent / "_app" / script_name,
+                _app_dir() / script_name,
+            )
+            service_path = next((path for path in service_candidates if path.is_file()), service_candidates[0])
             if not py.exists() or not service_path.exists():
-                self._post_ui( lambda: self.log(f"Режим {engine} не установлен. Запустите install.bat."))
+                checked = ", ".join(str(path) for path in service_candidates)
+                self._post_ui(lambda: self.log(
+                    f"Режим {engine} не установлен: python={py.exists()}, сервис={service_path.exists()}. "
+                    f"Проверены пути: {checked}"
+                ))
                 return False
             expected_model_arg = expected_model if engine == "voxcpm2" else None
             if self._cosyvoice_model_loaded(rest_url, expected_version=expected,
