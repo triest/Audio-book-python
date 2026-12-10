@@ -3813,7 +3813,9 @@ def _normalize_silero_intro_compounds(text: str) -> str:
 
 def _segments_with_pauses(text: str, sentence_break_ms: int, paragraph_break_ms: int,
                            comma_break_ms: int, max_chars: int = 350,
-                           split_commas: bool = True):
+                           split_commas: bool = True, dash_break_ms: int | None = None,
+                           colon_break_ms: int | None = None,
+                           semicolon_break_ms: int | None = None):
     """Делит текст главы на короткие озвучиваемые куски по знакам
     препинания (абзац -> предложение -> часть предложения по запятым/тире),
     и для каждого куска сразу вычисляет длину паузы (мс), которая должна
@@ -3827,6 +3829,9 @@ def _segments_with_pauses(text: str, sentence_break_ms: int, paragraph_break_ms:
     Возвращает список (текст_куска, пауза_после_мс).
     """
     paragraphs = [p.strip() for p in text.split("\n") if p.strip()] or [text.strip()]
+    dash_break_ms = comma_break_ms if dash_break_ms is None else dash_break_ms
+    colon_break_ms = comma_break_ms if colon_break_ms is None else colon_break_ms
+    semicolon_break_ms = comma_break_ms if semicolon_break_ms is None else semicolon_break_ms
     segments: list[tuple[str, int]] = []
 
     for pi, para in enumerate(paragraphs):
@@ -3843,7 +3848,15 @@ def _segments_with_pauses(text: str, sentence_break_ms: int, paragraph_break_ms:
             for ci, part in enumerate(comma_parts):
                 is_last_comma = ci == len(comma_parts) - 1
                 if not is_last_comma:
-                    pause = comma_break_ms
+                    ending = part.rstrip()[-1:] if part.rstrip() else ""
+                    if ending == ";":
+                        pause = semicolon_break_ms
+                    elif ending == ":":
+                        pause = colon_break_ms
+                    elif ending in ("—", "–", "-"):
+                        pause = dash_break_ms
+                    else:
+                        pause = comma_break_ms
                 elif not is_last_sentence:
                     pause = sentence_break_ms
                 elif not is_last_para:
@@ -6156,7 +6169,9 @@ def run_silero(chapters, outdir: Path, start: int, speaker: str, sample_rate: in
                use_stress_online: bool = False,
                book_stress_overrides_path: "Path | str | None" = None,
                strip_monosyllables: bool = True,
-               stress_review: "bool | None" = None):
+               stress_review: "bool | None" = None,
+               dash_break_ms: int | None = None, colon_break_ms: int | None = None,
+               semicolon_break_ms: int | None = None):
     """Озвучка через Silero TTS — нейросетевой русский голос, локально.
     По умолчанию v5_6_ru (последняя модель: эмфазы, восклицания, вопросы; прежняя — v5_5_ru).
 
@@ -6279,8 +6294,10 @@ def run_silero(chapters, outdir: Path, start: int, speaker: str, sample_rate: in
         part_text = apply_stress_layers(part_text, stress_engine, silero_stress_accentor)
         part_text = restore_stress_placeholders(part_text, _stress_placeholders)
         part_text = restore_pronunciation_substitutions(part_text, _pron_held)
-        if stress_engine != "native":
-            part_text = _normalize_silero_intro_compounds(part_text)
+        # Keep the two introductory compounds as one spoken word in every
+        # stress mode. The explicit form fixes native Silero's split reading
+        # without enabling the full client-side stress layer.
+        part_text = _normalize_silero_intro_compounds(part_text)
         # put_yo — тоже встроенный механизм САМОГО Silero (не silero-stress), и он
         # применяется к уже восстановленному тексту целиком, без разбора, что
         # именно пришло из словаря — в отличие от put_accent (который, судя
@@ -6385,6 +6402,8 @@ def run_silero(chapters, outdir: Path, start: int, speaker: str, sample_rate: in
             for part_text, pause_ms in _segments_with_pauses(
                 group_text, sentence_break_ms=sentence_break_ms,
                 paragraph_break_ms=paragraph_break_ms, comma_break_ms=comma_break_ms,
+                dash_break_ms=dash_break_ms, colon_break_ms=colon_break_ms,
+                semicolon_break_ms=semicolon_break_ms,
                 max_chars=max_chars, split_commas=False,
             ):
                 segments.append((part_text, pause_ms, group_voice))
@@ -6513,7 +6532,9 @@ def _prosody_wrap(escaped_sentence: str, original_sentence: str, emphasize: bool
 def text_to_ssml(text: str, sentence_break_ms: int = 320,
                   paragraph_break_ms: int = 550, comma_break_ms: int = 180,
                   emphasize: bool = True, paragraph_prosody: "list | None" = None,
-                  sentence_prosody: "list | dict | None" = None) -> str:
+                  sentence_prosody: "list | dict | None" = None,
+                  dash_break_ms: int | None = None, colon_break_ms: int | None = None,
+                  semicolon_break_ms: int | None = None) -> str:
     """Превращает обычный текст главы в SSML-документ для Silero.
 
     * абзацы -> <p>, между ними длинная пауза (paragraph_break_ms);
@@ -6541,6 +6562,16 @@ def text_to_ssml(text: str, sentence_break_ms: int = 320,
     уже готового SSML, который присылает этот клиент.
     """
     paragraphs = [p.strip() for p in text.split("\n") if p.strip()] or [text.strip()]
+    dash_break_ms = comma_break_ms if dash_break_ms is None else dash_break_ms
+    colon_break_ms = comma_break_ms if colon_break_ms is None else colon_break_ms
+    semicolon_break_ms = comma_break_ms if semicolon_break_ms is None else semicolon_break_ms
+
+    def _soft_pause(match):
+        punctuation = match.group(1)
+        pause = (dash_break_ms if punctuation in ("—", "–", "--") else
+                 colon_break_ms if punctuation == ":" else
+                 semicolon_break_ms if punctuation == ";" else comma_break_ms)
+        return f'{_xml_escape(punctuation)}<break time="{pause}ms"/> '
 
     p_chunks = []
     sentence_idx = 0
@@ -6549,10 +6580,7 @@ def text_to_ssml(text: str, sentence_break_ms: int = 320,
         s_chunks = []
         for sent in sentences:
             escaped = _xml_escape(sent)
-            escaped = _SOFT_PAUSE_RE.sub(
-                lambda m: f'{_xml_escape(m.group(1))}<break time="{comma_break_ms}ms"/> ',
-                escaped,
-            )
+            escaped = _SOFT_PAUSE_RE.sub(_soft_pause, escaped)
             escaped = _DA_UZH_RE.sub(r'\1<break time="60ms"/> ', escaped)
             escaped = _LETTER_MARK_RE.sub(lambda m: f'<break time="100ms"/> <prosody rate="80%">{m.group(1)}</prosody>', escaped)
             wrapped = _prosody_wrap(escaped, sent, emphasize)
@@ -6661,7 +6689,9 @@ def run_silero_rest(chapters, outdir: Path, start: int, speaker: str, sample_rat
                      smart_emotion: bool = False, emotion_attribution=None,
                      strip_monosyllables: bool = True,
                      stress_review: "bool | None" = None,
-                     asr_repair: bool = False):
+                     asr_repair: bool = False,
+                     dash_break_ms: int | None = None, colon_break_ms: int | None = None,
+                     semicolon_break_ms: int | None = None):
     """Озвучка через Silero-REST-Service (см. https://github.com/Flokss/Silero-REST-Service).
 
     Текст каждой главы автоматически превращается в SSML с интонационными
@@ -6810,10 +6840,9 @@ def run_silero_rest(chapters, outdir: Path, start: int, speaker: str, sample_rat
         plain_text_chunk, _pron_held = protect_pronunciation_substitutions(plain_text_chunk, pron_subs)
         plain_text_chunk = protect_designator_letters(plain_text_chunk, _pron_held)
         plain_text_chunk = numbers_to_words_ru(plain_text_chunk)
-        # Native mode sends hyphenated words unchanged so Silero can interpret
-        # them in context; client-side compound rewrites belong only to marked modes.
-        if stress_engine != "native":
-            plain_text_chunk = _normalize_silero_intro_compounds(plain_text_chunk)
+        # Normalize only «во-первых/во-вторых» for every mode. This targeted
+        # pronunciation repair is independent of the selected stress pipeline.
+        plain_text_chunk = _normalize_silero_intro_compounds(plain_text_chunk)
         expected_words = _spoken_word_sequence(
             restore_pronunciation_substitutions(plain_text_chunk, _pron_held)
         )
@@ -6890,6 +6919,9 @@ def run_silero_rest(chapters, outdir: Path, start: int, speaker: str, sample_rat
             emphasize=emphasize,
             paragraph_prosody=para_prosody_list,
             sentence_prosody=sentence_prosody,
+            dash_break_ms=dash_break_ms,
+            colon_break_ms=colon_break_ms,
+            semicolon_break_ms=semicolon_break_ms,
         )
         if ssml_tweak is not None:
             original_ssml = ssml

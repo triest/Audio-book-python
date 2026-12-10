@@ -975,6 +975,27 @@ class UIBuilderMixin:
             values=list(_stress_labels.values()),
         )
         self.stress_engine_combo.grid(row=irow, column=1, sticky="w", pady=3)
+        irow += 1
+        self.dash_break_label = ttk.Label(intonation, text="Пауза на -- (двойной дефис), мс:")
+        self.dash_break_label.grid(row=irow, column=0, sticky="w", pady=3)
+        self.dash_break_var = tk.IntVar(value=240)
+        self.dash_break_spin = ttk.Spinbox(intonation, from_=0, to=1500, increment=10, textvariable=self.dash_break_var, width=8)
+        self.dash_break_spin.grid(row=irow, column=1, sticky="w", pady=3)
+
+        irow += 1
+        self.colon_break_label = ttk.Label(intonation, text="Пауза на двоеточии, мс:")
+        self.colon_break_label.grid(row=irow, column=0, sticky="w", pady=3)
+        self.colon_break_var = tk.IntVar(value=220)
+        self.colon_break_spin = ttk.Spinbox(intonation, from_=0, to=1500, increment=10, textvariable=self.colon_break_var, width=8)
+        self.colon_break_spin.grid(row=irow, column=1, sticky="w", pady=3)
+
+        irow += 1
+        self.semicolon_break_label = ttk.Label(intonation, text="Пауза на точке с запятой, мс:")
+        self.semicolon_break_label.grid(row=irow, column=0, sticky="w", pady=3)
+        self.semicolon_break_var = tk.IntVar(value=280)
+        self.semicolon_break_spin = ttk.Spinbox(intonation, from_=0, to=1500, increment=10, textvariable=self.semicolon_break_var, width=8)
+        self.semicolon_break_spin.grid(row=irow, column=1, sticky="w", pady=3)
+
 
         irow += 1
         self.kokoro_stress_label = ttk.Label(intonation, text="Ударения Kokoro:")
@@ -993,6 +1014,22 @@ class UIBuilderMixin:
         self.kokoro_stress_combo = ttk.Combobox(
             intonation, textvariable=self._kokoro_stress_label_var,
             state="readonly", width=46, values=list(self._kokoro_stress_labels.values()),
+        irow += 1
+        self.silero_ab_var = tk.StringVar(value="off")
+        ttk.Label(intonation, text="A/B-профиль Silero:").grid(row=irow, column=0, sticky="w", pady=3)
+        self.silero_ab_combo = ttk.Combobox(
+            intonation, textvariable=self.silero_ab_var, state="readonly", width=35,
+            values=("off", "A — естественный (Silero native)", "B — layered stress"),
+        )
+        self.silero_ab_combo.grid(row=irow, column=1, sticky="w", pady=3)
+        self.silero_ab_combo.bind("<<ComboboxSelected>>", self._apply_silero_ab_profile)
+        self.silero_ab_hint = ttk.Label(
+            intonation,
+            text="Синтезируйте один и тот же отрывок дважды: A и B сохраняются в разные папки и сравнивают только способ расстановки ударений. Список проверки слов остаётся включённым.",
+            foreground="gray", justify="left", wraplength=560,
+        )
+        self.silero_ab_hint.grid(row=irow + 1, column=0, columnspan=2, sticky="w", pady=(0, 3))
+
         )
         self.kokoro_stress_combo.grid(row=irow, column=1, sticky="w", pady=3)
 

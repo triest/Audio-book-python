@@ -150,6 +150,7 @@ SETTINGS_FIELDS = [
     "cosyvoice_rest_url_var", "cosyvoice_engine_var", "voxcpm_model_var",
     "voxcpm_reference_audio_var", "voxcpm_reference_text_var",
     "sentence_break_var", "paragraph_break_var", "comma_break_var",
+    "dash_break_var", "colon_break_var", "semicolon_break_var", "silero_ab_var",
     "accent_var", "yo_var", "emphasis_var", "stress_engine_var", "kokoro_stress_mode_var",
     "smart_emotion_var",
     "yandex_api_key_var", "yandex_folder_id_var", "yandex_voice_var", "yandex_speed_var",
@@ -391,6 +392,19 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                  "silero-stress -> slovnet grammar gate; review list ON (review_list.json), monosyllable "
                  "stress OFF (stripped); speaker attribution and smart emotions disabled.")
         self._save_settings()
+
+    def _apply_silero_ab_profile(self, _event=None):
+        """Keep a repeatable A/B comparison focused on the stress pipeline."""
+        profile = self.silero_ab_var.get()
+        if profile.startswith("A"):
+            self.stress_engine_var.set("native")
+        elif profile.startswith("B"):
+            self.stress_engine_var.set("silero")
+        if profile != "off":
+            self.log(
+                f"A/B-профиль {profile[0]}: режим ударений «{self.stress_engine_var.get()}». "
+                "Один и тот же текст будет сохранён в отдельную папку профиля."
+            )
 
     def _save_settings(self):
         """Сохраняет текущие настройки в JSON-файл рядом со скриптом —
@@ -839,6 +853,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         )
         for pause_widget in (self.comma_break_spin, self.sentence_break_spin, self.paragraph_break_spin):
             pause_widget.configure(state="normal" if pauses_supported else "disabled")
+        for pause_widget in (self.colon_break_spin, self.semicolon_break_spin):
+            pause_widget.configure(state="normal" if mode == "silero_rest" else "disabled")
         # Attribution is currently not wired to an active provider in the GUI;
         # keeping it disabled prevents a checked but ignored option.
         self.attribution_check.configure(state="disabled")
@@ -941,6 +957,11 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             self.paragraph_break_label, self.paragraph_break_spin,
             show=pauses_supported,
         )
+        self._show_row(self.colon_break_label, self.colon_break_spin,
+                       self.semicolon_break_label, self.semicolon_break_spin,
+                       show=mode == "silero_rest")
+        self._show_row(self.dash_break_label, self.dash_break_spin, show=False)
+        self._show_row(self.silero_ab_combo, self.silero_ab_hint, show=silero_like)
         # "Усиливать интонацию «?!»" — это SSML-фича самого Silero REST;
         # ударения/"ё" — фичи самого Silero — у CosyVoice ничего этого нет,
         # прячем эти конкретные строки внутри общей рамки интонации.
@@ -1651,6 +1672,12 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
 
         mode = self._current_mode()
         outdir = Path(self.outdir_var.get().strip() or "audiobook_output")
+        if mode in ("silero", "silero_rest"):
+            ab_profile = self.silero_ab_var.get()
+            if ab_profile.startswith("A"):
+                outdir = outdir / "Silero_AB_A_native"
+            elif ab_profile.startswith("B"):
+                outdir = outdir / "Silero_AB_B_layered"
         start = max(1, int(self.start_var.get()))
         play = self.play_var.get()
 
@@ -1707,6 +1734,9 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                         sentence_break_ms=int(self.sentence_break_var.get()),
                         paragraph_break_ms=int(self.paragraph_break_var.get()),
                         comma_break_ms=int(self.comma_break_var.get()),
+                        dash_break_ms=int(self.dash_break_var.get()),
+                        colon_break_ms=int(self.colon_break_var.get()),
+                        semicolon_break_ms=int(self.semicolon_break_var.get()),
                         put_accent=self.accent_var.get(),
                         put_yo=self.yo_var.get(),
                         stress_engine=self.stress_engine_var.get(),
