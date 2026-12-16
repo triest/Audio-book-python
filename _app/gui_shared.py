@@ -178,3 +178,5 @@ def add_context_menu(widget):
 
     widget.bind("<Button-3>", show_menu)
     return widget
+
+MAT_TTS_EXPECTED_SERVICE_VERSION = "2026-12-16.5-mat-tts-v2"

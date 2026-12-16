@@ -42,6 +42,7 @@ from fb2_reader import (
     KITTEN_MINI_DEFAULT_URL, KITTEN_MINI_VOICES, QWEN_RU_STRESS_DEFAULT_URL,
     SUPERTONIC3_DEFAULT_VOICE,
     SUPERTONIC3_VOICES,
+    MAT_TTS_DEFAULT_URL, MAT_TTS_VOICES, MAT_TTS_DEFAULT_VOICE, run_mat_tts,
     book_manual_stress_overrides_path,
     stress_dry_run,
     _load_character_voice_map,
@@ -162,6 +163,7 @@ SETTINGS_FIELDS = [
     "qwen_local_instruct_var", "qwen_local_seed_var",
     "libra_voice_var", "libra_style_var", "libra_pace_var", "libra_seed_var",
     "supertonic3_voice_var", "supertonic3_speed_var", "supertonic3_steps_var",
+    "mat_voice_var",
     "kitten_mini_voice_var", "qwen_ru_reference_audio_var", "qwen_ru_reference_text_var",
     "dialogue_var", "attribution_var", "attribution_provider_var",
     "attribution_api_key_var", "attribution_model_var", "attribution_folder_id_var",
@@ -206,6 +208,7 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         self._qwen_local_started_by_us = False
         self._libra_proc: subprocess.Popen | None = None
         self._supertonic3_proc: subprocess.Popen | None = None
+        self._mat_tts_proc = None
         self._kitten_mini_proc: subprocess.Popen | None = None
         self._qwen_ru_stress_proc: subprocess.Popen | None = None
         self._mixer_ready = False
@@ -772,7 +775,7 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
     def _on_mode_changed(self, prewarm: bool = False):
         mode = self._current_mode()
         if mode == "libra_tts" or (
-            mode in ("shtorm_voxcpm2", "supertonic3") and self.stress_engine_var.get() == "native"
+            mode in ("shtorm_voxcpm2", "supertonic3", "mat_tts") and self.stress_engine_var.get() == "native"
         ):
             self.stress_engine_var.set("silero")
         self.mode_desc.configure(text=TTS_MODE_HINTS.get(mode, TTS_MODES.get(mode, "")))
@@ -807,6 +810,7 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         model_service_mode = capabilities.model_service
         libra_mode = capabilities.libra
         supertonic3_mode = capabilities.supertonic3
+        mat_mode = capabilities.mat_tts
         silero_like = capabilities.silero
         shtorm_stress_supported = capabilities.shtorm_reference
         pauses_supported = capabilities.pauses
@@ -903,6 +907,7 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         self.libra_seed_spin.configure(state="normal" if libra_mode else "disabled")
         self.supertonic3_speed_spin.configure(state="normal" if supertonic3_mode else "disabled")
         self.supertonic3_steps_spin.configure(state="normal" if supertonic3_mode else "disabled")
+        self.mat_voice_combo.configure(state="readonly" if mat_mode else "disabled")
         for widget_name in ("qwen_ru_reference_audio_entry", "qwen_ru_reference_text_entry", "qwen_ru_reference_browse"):
             widget=getattr(self,widget_name,None)
             if widget is not None: widget.configure(state="normal" if qwen_ru_mode else "disabled")
@@ -929,6 +934,7 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         self._qwen_frame.pack_forget()
         self._libra_frame.pack_forget()
         self._supertonic3_frame.pack_forget()
+        self._mat_frame.pack_forget()
         self._qwen_ru_frame.pack_forget()
         self._shtorm_reference_frame.pack_forget()
         self._intonation_frame.pack_forget()
@@ -947,6 +953,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             self._libra_frame.pack(fill="x", pady=(8, 0))
         if supertonic3_mode:
             self._supertonic3_frame.pack(fill="x", pady=(8, 0))
+        if mat_mode:
+            self._mat_frame.pack(fill="x", pady=(8, 0))
         if shtorm_stress_supported:
             self._shtorm_reference_frame.pack(fill="x", pady=(8, 0))
         if pauses_supported or stress_controls_supported:
@@ -1006,6 +1014,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             self._set_libra_voices()
         elif supertonic3_mode:
             self._set_supertonic3_voices()
+        elif mat_mode:
+            self._set_mat_voices()
         elif model_service_mode:
             self._set_cosyvoice_voices()
             if not self._cosyvoice_voices and not self._cosyvoice_refresh_scheduled:
@@ -1116,6 +1126,28 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         index = self.voice_combo.current()
         return keys[index] if 0 <= index < len(keys) else SUPERTONIC3_DEFAULT_VOICE
 
+    def _set_mat_voices(self):
+        keys = list(MAT_TTS_VOICES)
+        labels = [f"{key} — {MAT_TTS_VOICES[key]}" for key in keys]
+        self.voice_combo.configure(values=labels, state="readonly")
+        current = self.mat_voice_var.get()
+        self.voice_combo.current(keys.index(current) if current in keys else 0)
+        self.mat_voice_combo.current(keys.index(current) if current in keys else 0)
+
+    def _on_mat_voice_selected(self, _event=None):
+        if self._current_mode() == "mat_tts":
+            widget = self.mat_voice_combo if _event and _event.widget == self.mat_voice_combo else self.voice_combo
+            idx = widget.current()
+            keys = list(MAT_TTS_VOICES)
+            if 0 <= idx < len(keys):
+                self.mat_voice_var.set(keys[idx])
+                self.voice_combo.current(idx)
+                self.mat_voice_combo.current(idx)
+
+    def _selected_mat_voice(self) -> str:
+        value = self.mat_voice_var.get()
+        return value if value in MAT_TTS_VOICES else MAT_TTS_DEFAULT_VOICE
+
     def _refresh_qwen_voice_list(self, mode: str):
         """Список голосов у облачного (DashScope) и локального (свой
         Gradio-сервер) Qwen3-TTS РАЗНЫЙ — при переключении режима
@@ -1156,6 +1188,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             return list(LIBRA_TTS_VOICES)
         if mode == "supertonic3":
             return list(SUPERTONIC3_VOICES)
+        if mode == "mat_tts":
+            return list(MAT_TTS_VOICES)
         if mode in ("cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru"):
             return list(self._cosyvoice_voices)
         if mode == "piper":
@@ -1170,7 +1204,7 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
         mode = self._current_mode()
         self.dialogue_list.delete(0, "end")
         supported = mode in (
-            "silero", "silero_rest", "offline", "yandex", "qwen_tts", "qwen_tts_local", "libra_tts", "supertonic3",
+            "silero", "silero_rest", "offline", "yandex", "qwen_tts", "qwen_tts_local", "libra_tts", "supertonic3", "mat_tts",
             "cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru", "piper",
         )
 
@@ -1198,6 +1232,9 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                 self.dialogue_list.insert("end", f"{k} — {v}")
         elif mode == "supertonic3":
             for k, v in SUPERTONIC3_VOICES.items():
+                self.dialogue_list.insert("end", f"{k} — {v}")
+        elif mode == "mat_tts":
+            for k, v in MAT_TTS_VOICES.items():
                 self.dialogue_list.insert("end", f"{k} — {v}")
         elif mode in ("cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru"):
             for k in self._cosyvoice_voices:
@@ -1478,6 +1515,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
             main_voice = self._selected_cosyvoice_voice()
         elif mode == "libra_tts":
             main_voice = self._selected_libra_voice()
+        elif mode == "mat_tts":
+            main_voice = self._selected_mat_voice()
         elif mode == "supertonic3":
             main_voice = self._selected_supertonic3_voice()
         elif mode == "kitten_mini":
@@ -1979,6 +2018,21 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                             book_manual_stress_overrides_path(self.book_path) if self.book_path else None
                         ),
                     )
+                elif mode == "mat_tts":
+                    self._post_ui(lambda: self.log("Загружаю Mat-TTS v2; первая загрузка модели может занять несколько минут…"))
+                    if not self._ensure_mat_tts_service_running():
+                        raise RuntimeError("Не удалось запустить Mat-TTS v2. Проверьте install.bat mat-tts и журнал сервиса.")
+                    run_mat_tts(
+                        self.chapters, outdir, start, play, MAT_TTS_DEFAULT_URL,
+                        voice=self._selected_mat_voice(), on_progress=self._on_synthesis_progress,
+                        chapter_indices=chapter_indices, char_ranges=char_ranges,
+                        dialogue_voices=dialogue_voices, attribution=attribution,
+                        should_stop=lambda: self._stop_requested, play_fn=self._embedded_play,
+                        stress_engine=self.stress_engine_var.get(),
+                        strip_monosyllables=self.strip_mono_var.get(),
+                        stress_review=self.stress_review_var.get(),
+                        book_stress_overrides_path=(book_manual_stress_overrides_path(self.book_path) if self.book_path else None),
+                    )
                 elif mode in ("cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru"):
                     cv_rest_url = self.cosyvoice_rest_url_var.get().strip() or COSYVOICE_DEFAULT_REST_URL
                     if mode == "shtorm_voxcpm2" and not self.voxcpm_reference_audio_var.get().strip():
@@ -2173,6 +2227,8 @@ class AudiobookApp(ServiceManagementMixin, CosyVoiceVoicesMixin, PlayerMixin, UI
                 self._supertonic3_proc.terminate()
             except Exception:
                 pass
+        if self._mat_tts_proc is not None and self._mat_tts_proc.poll() is None:
+            self._mat_tts_proc.terminate()
         for proc in (self._kitten_mini_proc, self._qwen_ru_stress_proc):
             if proc is not None and proc.poll() is None:
                 try: proc.terminate()

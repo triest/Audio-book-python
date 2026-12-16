@@ -14,6 +14,7 @@ class ModeCapabilities:
     model_service: bool = False
     libra: bool = False
     supertonic3: bool = False
+    mat_tts: bool = False
     silero: bool = False
     shtorm_reference: bool = False
     pauses: bool = False
@@ -31,12 +32,13 @@ class ModeCapabilities:
         shtorm_reference = mode == "shtorm_voxcpm2"
         libra = mode == "libra_tts"
         supertonic3 = mode == "supertonic3"
+        mat_tts = mode == "mat_tts"
         kitten_mini = mode == "kitten_mini"
         qwen_ru_stress = mode == "qwen_ru_stress"
         kokoro_stress = mode == "kokoro_ru"
         silero_stress = (
             silero or shtorm_reference or supertonic3 or libra
-            or kitten_mini or qwen_ru_stress
+            or kitten_mini or qwen_ru_stress or mat_tts
         )
         model_service = mode in {
             "cosyvoice", "voxcpm2", "shtorm_voxcpm2", "f5_tts", "kokoro_ru"
@@ -50,6 +52,7 @@ class ModeCapabilities:
             model_service=model_service,
             libra=libra,
             supertonic3=supertonic3,
+            mat_tts=mat_tts,
             silero=silero,
             shtorm_reference=shtorm_reference,
             pauses=pauses,

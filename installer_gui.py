@@ -14,6 +14,7 @@ from tkinter import messagebox, ttk
 ROOT = Path(__file__).resolve().parent
 
 MODEL_CHOICES = {
+    "mat-tts": ("Mat-TTS v2", "Русская модель OpenRAIL, отдельное окружение с CUDA при наличии.", False),
     "voxcpm": ("VoxCPM2", "Базовая модель; отдельное локальное окружение.", True),
     "kokoro": ("Kokoro-RU", "Русская локальная модель; отдельное окружение.", True),
     "libra": ("Libra-TTS", "Локальный режим; установщик выберет CUDA или ONNX/CPU backend.", False),
@@ -59,7 +60,7 @@ class InstallerWindow:
 
         choices = ttk.LabelFrame(body, text="Дополнительные TTS-модели", padding=12)
         choices.pack(fill="x")
-        for key in ("voxcpm", "kokoro", "libra", "shtorm", "supertonic", "qwen", "qwen-ru-stress", "kitten-mini"):
+        for key in ("voxcpm", "kokoro", "libra", "shtorm", "supertonic", "qwen", "qwen-ru-stress", "kitten-mini", "mat-tts"):
             self._show_choice(choices, key)
 
         optional = ttk.LabelFrame(body, text="Дополнительные компоненты", padding=12)
@@ -188,6 +189,7 @@ class InstallerWindow:
             for key, arg, label in (
                 ("libra", "libra", "Libra-TTS"),
                 ("shtorm", "voxcpm-shtorm", "Shtorm VoxCPM2-RU"),
+                ("mat-tts", "mat-tts", "Mat-TTS v2"),
                 ("supertonic", "supertonic", "Supertonic 3"),
                 ("qwen", "qwen", "Qwen3-TTS"),
                 ("qwen-ru-stress", "qwen-ru-stress", "Qwen Ru-Stress-CF"),

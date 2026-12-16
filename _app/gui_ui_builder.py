@@ -4,6 +4,7 @@ from pathlib import Path
 from tkinter import ttk, filedialog
 
 from fb2_reader import (
+    MAT_TTS_VOICES, MAT_TTS_DEFAULT_VOICE,
     ATTRIBUTION_PROVIDERS,
     DEFAULT_ATTRIBUTION_MODEL,
     DEFAULT_ATTRIBUTION_PROVIDER,
@@ -895,6 +896,22 @@ class UIBuilderMixin:
         self._supertonic3_frame = supertonic3_frame
         self._supertonic3_frame.pack_forget()
 
+        # --- Mat-TTS v2 separate experimental mode ---
+        mat_frame = ttk.LabelFrame(right_scroll, text="Mat-TTS v2 (локальная русская модель)", padding=10)
+        mat_frame.pack(fill="x", pady=(8, 0))
+        self.mat_voice_var = tk.StringVar(value=MAT_TTS_DEFAULT_VOICE)
+        ttk.Label(mat_frame, text="Голос:").grid(row=0, column=0, sticky="w", pady=3)
+        self.mat_voice_combo = ttk.Combobox(mat_frame,
+            state="disabled", values=[f"{k} — {v}" for k,v in MAT_TTS_VOICES.items()], width=24)
+        self.mat_voice_combo.grid(row=0, column=1, sticky="ew", pady=3)
+        ttk.Label(mat_frame, text="CUDA включается автоматически. Поддерживаются словари и Silero-stress. "
+            "Веса OpenRAIL. Установка: install.bat mat-tts.",
+            foreground="#555", justify="left", wraplength=360).grid(row=1,column=0,columnspan=2,sticky="w",pady=(6,0))
+        mat_frame.columnconfigure(1, weight=1)
+        self._mat_frame = mat_frame
+        self.mat_voice_combo.bind("<<ComboboxSelected>>", self._on_mat_voice_selected, add="+")
+        self._mat_frame.pack_forget()
+
         # Shtorm standalone voice conditioning: the same recording is used for every chunk.
         shtorm_ref = ttk.LabelFrame(right_scroll, text="Голос Shtorm VoxCPM2", padding=10)
         self.voxcpm_reference_audio_entry = ttk.Entry(shtorm_ref, textvariable=self.voxcpm_reference_audio_var, state="disabled")
@@ -928,6 +945,27 @@ class UIBuilderMixin:
         )
 
         irow += 1
+        self.dash_break_label = ttk.Label(intonation, text="Пауза на -- (двойной дефис), мс:")
+        self.dash_break_label.grid(row=irow, column=0, sticky="w", pady=3)
+        self.dash_break_var = tk.IntVar(value=240)
+        self.dash_break_spin = ttk.Spinbox(intonation, from_=0, to=1500, increment=10, textvariable=self.dash_break_var, width=8)
+        self.dash_break_spin.grid(row=irow, column=1, sticky="w", pady=3)
+
+        irow += 1
+        self.colon_break_label = ttk.Label(intonation, text="Пауза на двоеточии, мс:")
+        self.colon_break_label.grid(row=irow, column=0, sticky="w", pady=3)
+        self.colon_break_var = tk.IntVar(value=220)
+        self.colon_break_spin = ttk.Spinbox(intonation, from_=0, to=1500, increment=10, textvariable=self.colon_break_var, width=8)
+        self.colon_break_spin.grid(row=irow, column=1, sticky="w", pady=3)
+
+        irow += 1
+        self.semicolon_break_label = ttk.Label(intonation, text="Пауза на точке с запятой, мс:")
+        self.semicolon_break_label.grid(row=irow, column=0, sticky="w", pady=3)
+        self.semicolon_break_var = tk.IntVar(value=280)
+        self.semicolon_break_spin = ttk.Spinbox(intonation, from_=0, to=1500, increment=10, textvariable=self.semicolon_break_var, width=8)
+        self.semicolon_break_spin.grid(row=irow, column=1, sticky="w", pady=3)
+
+        irow += 1
         self.sentence_break_label = ttk.Label(intonation, text="Пауза между предложениями, мс:")
         self.sentence_break_label.grid(row=irow, column=0, sticky="w", pady=3)
         self.sentence_break_var = tk.IntVar(value=320)
@@ -944,6 +982,22 @@ class UIBuilderMixin:
         self.paragraph_break_spin.grid(
             row=irow, column=1, sticky="w", pady=3
         )
+
+        irow += 1
+        self.silero_ab_var = tk.StringVar(value="off")
+        ttk.Label(intonation, text="A/B-профиль Silero:").grid(row=irow, column=0, sticky="w", pady=3)
+        self.silero_ab_combo = ttk.Combobox(
+            intonation, textvariable=self.silero_ab_var, state="readonly", width=35,
+            values=("off", "A — естественный (Silero native)", "B — layered stress"),
+        )
+        self.silero_ab_combo.grid(row=irow, column=1, sticky="w", pady=3)
+        self.silero_ab_combo.bind("<<ComboboxSelected>>", self._apply_silero_ab_profile)
+        self.silero_ab_hint = ttk.Label(
+            intonation,
+            text="Синтезируйте один и тот же отрывок дважды: A и B сохраняются в разные папки и сравнивают только способ расстановки ударений. Список проверки слов остаётся включённым.",
+            foreground="gray", justify="left", wraplength=560,
+        )
+        self.silero_ab_hint.grid(row=irow + 1, column=0, columnspan=2, sticky="w", pady=(0, 3))
 
         irow += 1
         self.accent_var = tk.BooleanVar(value=True)
@@ -975,27 +1029,6 @@ class UIBuilderMixin:
             values=list(_stress_labels.values()),
         )
         self.stress_engine_combo.grid(row=irow, column=1, sticky="w", pady=3)
-        irow += 1
-        self.dash_break_label = ttk.Label(intonation, text="Пауза на -- (двойной дефис), мс:")
-        self.dash_break_label.grid(row=irow, column=0, sticky="w", pady=3)
-        self.dash_break_var = tk.IntVar(value=240)
-        self.dash_break_spin = ttk.Spinbox(intonation, from_=0, to=1500, increment=10, textvariable=self.dash_break_var, width=8)
-        self.dash_break_spin.grid(row=irow, column=1, sticky="w", pady=3)
-
-        irow += 1
-        self.colon_break_label = ttk.Label(intonation, text="Пауза на двоеточии, мс:")
-        self.colon_break_label.grid(row=irow, column=0, sticky="w", pady=3)
-        self.colon_break_var = tk.IntVar(value=220)
-        self.colon_break_spin = ttk.Spinbox(intonation, from_=0, to=1500, increment=10, textvariable=self.colon_break_var, width=8)
-        self.colon_break_spin.grid(row=irow, column=1, sticky="w", pady=3)
-
-        irow += 1
-        self.semicolon_break_label = ttk.Label(intonation, text="Пауза на точке с запятой, мс:")
-        self.semicolon_break_label.grid(row=irow, column=0, sticky="w", pady=3)
-        self.semicolon_break_var = tk.IntVar(value=280)
-        self.semicolon_break_spin = ttk.Spinbox(intonation, from_=0, to=1500, increment=10, textvariable=self.semicolon_break_var, width=8)
-        self.semicolon_break_spin.grid(row=irow, column=1, sticky="w", pady=3)
-
 
         irow += 1
         self.kokoro_stress_label = ttk.Label(intonation, text="Ударения Kokoro:")
@@ -1014,22 +1047,6 @@ class UIBuilderMixin:
         self.kokoro_stress_combo = ttk.Combobox(
             intonation, textvariable=self._kokoro_stress_label_var,
             state="readonly", width=46, values=list(self._kokoro_stress_labels.values()),
-        irow += 1
-        self.silero_ab_var = tk.StringVar(value="off")
-        ttk.Label(intonation, text="A/B-профиль Silero:").grid(row=irow, column=0, sticky="w", pady=3)
-        self.silero_ab_combo = ttk.Combobox(
-            intonation, textvariable=self.silero_ab_var, state="readonly", width=35,
-            values=("off", "A — естественный (Silero native)", "B — layered stress"),
-        )
-        self.silero_ab_combo.grid(row=irow, column=1, sticky="w", pady=3)
-        self.silero_ab_combo.bind("<<ComboboxSelected>>", self._apply_silero_ab_profile)
-        self.silero_ab_hint = ttk.Label(
-            intonation,
-            text="Синтезируйте один и тот же отрывок дважды: A и B сохраняются в разные папки и сравнивают только способ расстановки ударений. Список проверки слов остаётся включённым.",
-            foreground="gray", justify="left", wraplength=560,
-        )
-        self.silero_ab_hint.grid(row=irow + 1, column=0, columnspan=2, sticky="w", pady=(0, 3))
-
         )
         self.kokoro_stress_combo.grid(row=irow, column=1, sticky="w", pady=3)
 
@@ -1327,6 +1344,7 @@ class UIBuilderMixin:
         self.mode_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_mode_changed(prewarm=True))
         self.voice_combo.bind("<<ComboboxSelected>>", self._on_libra_voice_selected, add="+")
         self.voice_combo.bind("<<ComboboxSelected>>", self._on_supertonic3_voice_selected, add="+")
+        self.voice_combo.bind("<<ComboboxSelected>>", self._on_mat_voice_selected, add="+")
         self.voice_combo.bind("<<ComboboxSelected>>", self._on_kitten_voice_selected, add="+")
         self.model_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_model_changed())
         self.protocol("WM_DELETE_WINDOW", self._on_close)

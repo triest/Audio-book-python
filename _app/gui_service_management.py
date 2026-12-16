@@ -28,6 +28,7 @@ from gui_shared import (
     SUPERTONIC3_EXPECTED_SERVICE_VERSION,
     KITTEN_MINI_EXPECTED_SERVICE_VERSION,
     QWEN_RU_STRESS_EXPECTED_SERVICE_VERSION,
+    MAT_TTS_EXPECTED_SERVICE_VERSION,
 )
 
 
@@ -40,7 +41,7 @@ class ServiceManagementMixin:
         try:
             with urllib.request.urlopen(url+"/health",timeout=2) as response:
                 health=json.load(response)
-            if health.get("service_version")==expected and health.get("model_loaded"):
+            if health.get("service_version")==expected and (health.get("model_loaded") or (port == 5023 and health.get("lazy_load"))):
                 return True
         except Exception:
             pass
@@ -49,15 +50,22 @@ class ServiceManagementMixin:
         root=app_dir.parent if app_dir.name=="_app" else app_dir
         python=root/venv/"Scripts"/"python.exe"
         service=app_dir/script_name
+        if not service.exists() and port == 5023:
+            from app_paths import bundle_dir
+            service = bundle_dir() / script_name
         if not python.exists() or not service.exists():
             self._post_ui(lambda: self.log(f"{engine} не установлен. Выберите его в установщике install.bat."))
             return False
         env=dict(os.environ,PYTHONIOENCODING="utf-8")
-        env["KITTEN_MINI_PORT" if engine=="KittenTTS 2 Mini" else "QWEN_RU_STRESS_PORT"]=str(port)
+        if port == 5023:
+            env["MAT_TTS_ROOT"] = str(root)
+        port_env = {5023: "MAT_TTS_PORT", 5020: "KITTEN_MINI_PORT"}.get(port, "QWEN_RU_STRESS_PORT")
+        env[port_env]=str(port)
         proc=subprocess.Popen([str(python),"-u",str(service)],cwd=str(app_dir),env=env,
             stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace",bufsize=1,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform=="win32" else 0)
-        setattr(self,"_"+("kitten_mini" if port==5020 else "qwen_ru_stress")+"_proc",proc)
+        proc_name = {5023: "mat_tts", 5020: "kitten_mini"}.get(port, "qwen_ru_stress")
+        setattr(self,"_"+proc_name+"_proc",proc)
         def pump():
             if proc.stdout is None: return
             for line in proc.stdout:
@@ -69,7 +77,7 @@ class ServiceManagementMixin:
         while time.time()<deadline:
             try:
                 with urllib.request.urlopen(url+"/health",timeout=3) as response: health=json.load(response)
-                if health.get("service_version")==expected and health.get("model_loaded"):
+                if health.get("service_version")==expected and (health.get("model_loaded") or (port == 5023 and health.get("lazy_load"))):
                     backend=health.get("backend")
                     self._post_ui(lambda value=backend: self.log(f"{engine} готов ({value})."))
                     return True
@@ -89,6 +97,10 @@ class ServiceManagementMixin:
     def _ensure_qwen_ru_stress_service_running(self) -> bool:
         return self._ensure_added_tts_service("Qwen Ru-Stress-CF",5021,".venv_voxcpm",
             "qwen_ru_stress_rest_service.py",QWEN_RU_STRESS_EXPECTED_SERVICE_VERSION)
+
+    def _ensure_mat_tts_service_running(self) -> bool:
+        return self._ensure_added_tts_service("Mat-TTS v2", 5023, ".venv_mat_tts",
+            "mat_tts_rest_service.py", MAT_TTS_EXPECTED_SERVICE_VERSION, ready_timeout=1800.0)
 
     @staticmethod
     def _rest_url_is_local(url: str) -> bool:

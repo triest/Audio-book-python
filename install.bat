@@ -28,6 +28,7 @@ if /i "%~1"=="--list-models" (
     echo libra
     echo shtorm
     echo supertonic
+    echo mat-tts
     echo qwen
     echo qwen-ru-stress
     echo kitten-mini
@@ -102,6 +103,7 @@ if /i "%~1"=="f5" goto :f5_only
 if /i "%~1"=="xtts" goto :xtts_only
 if /i "%~1"=="libra" goto :libra_only
 if /i "%~1"=="supertonic" goto :supertonic_only
+if /i "%~1"=="mat-tts" goto :mat_tts_only
 if /i "%~1"=="voxcpm-shtorm" goto :voxcpm_shtorm_only
 
 echo ===============================================
@@ -925,6 +927,36 @@ if /i "!LIBRA_RUNTIME!"=="cuda" (
 )
 if errorlevel 1 exit /b 1
 echo Libra-TTS is ready. Select the separate Libra-TTS mode in the GUI.
+exit /b 0
+
+
+:mat_tts_only
+rem Mat-TTS v2 uses an isolated runtime and pinned model revision.
+set "MAT_ENV=%~dp0.venv_mat_tts"
+set "MAT_PY=%MAT_ENV%\Scripts\python.exe"
+if not exist "%MAT_PY%" py -3.11 -m venv "%MAT_ENV%"
+if not exist "%MAT_PY%" exit /b 1
+"%MAT_PY%" -m pip install --upgrade pip
+if errorlevel 1 exit /b 1
+set "MAT_GPU=0"
+if exist "%~dp0.venv\Scripts\python.exe" "%~dp0.venv\Scripts\python.exe" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" >nul 2>nul
+if not errorlevel 1 set "MAT_GPU=1"
+if "!MAT_GPU!"=="1" (
+    "%MAT_PY%" _app\tools\reuse_mat_torch.py
+    if not errorlevel 1 goto :mat_tts_dependencies
+)
+if "!MAT_GPU!"=="1" (
+    "%MAT_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% --no-deps "torch==2.11.0+cu126" --index-url https://download.pytorch.org/whl/cu126
+) else (
+    "%MAT_PY%" -m pip install %AUDIOBOOK_PIP_UPGRADE_FLAG% --no-deps "torch==2.11.0" --index-url https://download.pytorch.org/whl/cpu
+)
+if errorlevel 1 exit /b 1
+:mat_tts_dependencies
+"%MAT_PY%" -m pip install --upgrade-strategy only-if-needed "torch==2.11.0" "numpy>=1.26.4,<2.3" scipy soundfile pyyaml "vocos==0.1.0" "ruaccent==1.6.0" num2words "onnxruntime==1.32.0" huggingface_hub fastapi uvicorn safetensors
+if errorlevel 1 exit /b 1
+"%MAT_PY%" _app\tools\install_mat_tts_model.py
+if errorlevel 1 exit /b 1
+echo Mat-TTS v2 is ready.
 exit /b 0
 
 :supertonic_only

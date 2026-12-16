@@ -160,6 +160,7 @@ from silero_config import (
 SILERO_SPEAKERS = speaker_choices(DEFAULT_SILERO_MODEL)
 
 TTS_MODES = {
+    "mat_tts": "Mat-TTS v2 (локально, русский)",
     "silero": "Silero (локально, лучшее качество)",
     "silero_rest": "Silero REST (через сервис, SSML-паузы)",
     # The public mode name must expose the actual recommended engine.  The
@@ -187,6 +188,7 @@ TTS_MODES = {
 # Короткие рекомендации в GUI. Оценки опираются на проектные A/B-проверки;
 # где прослушивания не было, подсказка явно говорит об экспериментальном статусе.
 TTS_MODE_HINTS = {
+    "mat_tts": "Русский TTS с поддержкой Silero Stress и фиксированными голосами.",
     "silero": "Основной выбор для русской аудиокниги: эталон качества проекта, работает локально. Ударения улучшайте словарём и silero-stress.",
     "silero_rest": "Тот же Silero через локальный сервис. Выбирайте, если нужны SSML-паузы или функции REST; качество сопоставимо с локальным Silero.",
     "cosyvoice": "ESpeech RL-V2: рекомендуемый альтернативный голос, особенно если нужен профиль/клонирование. Подтверждённо хорошо работает на русском; сравнивайте с Silero на своей книге.",
@@ -3136,6 +3138,11 @@ LIBRA_TTS_STYLE_LABELS = {
     "documentary": "Документальный",
 }
 SUPERTONIC3_DEFAULT_URL = "http://127.0.0.1:5019"
+MAT_TTS_DEFAULT_URL = "http://127.0.0.1:5023"
+MAT_TTS_MODEL_REVISION = "0a5d8bd3cd4585dffb8acfc9102999bfaebe7355"
+MAT_TTS_VOICES = {"female": "Женский", "male": "Мужской"}
+MAT_TTS_DEFAULT_VOICE = "female"
+
 QWEN_RU_STRESS_DEFAULT_URL = "http://127.0.0.1:5021"
 KITTEN_MINI_DEFAULT_URL = "http://127.0.0.1:5020"
 KITTEN_MINI_VOICES = {"anastasia":"Анастасия", "natasha":"Наташа", "dmitri":"Дмитрий", "ivan":"Иван"}
@@ -3741,6 +3748,78 @@ def _run_stress_rest_tts(mode, chapters, outdir, start, play, server_url, voice,
                     if mode=="kitten_mini" and part_index<len(parts)-1:
                         silence_frames=int(params[2]*0.22)
                         combined.writeframesraw(b"\0"*(silence_frames*params[0]*params[1]))
+        _save_fingerprint(out_path,fingerprint)
+        if play: (play_fn or play_file)(out_path)
+
+
+def run_mat_tts(chapters, outdir: Path, start: int, play: bool, server_url: str,
+                 voice=MAT_TTS_DEFAULT_VOICE, on_progress=None, chapter_indices=None,
+                 char_ranges=None, dialogue_voices=None, attribution=None, should_stop=None,
+                 play_fn=None, stress_engine="none", strip_monosyllables=True,
+                 stress_review=False, book_stress_overrides_path=None):
+    """Synthesize a book through the pinned Mat-TTS v2 local worker."""
+    import io as _io
+    import wave
+    import requests
+    from mat_tts_text import normalize_mat_text
+    outdir.mkdir(parents=True, exist_ok=True)
+    selection = _select_chapters(chapters, start=start, chapter_indices=chapter_indices,
+                                 char_ranges=char_ranges)
+    stress_dict = load_stress_dictionary(book_overrides_path=book_stress_overrides_path)
+    stress_engine = normalize_stress_engine(stress_engine)
+    accentor = _load_silero_stress() if stress_engine == "silero" else None
+    reset_stress_review(label=Path(outdir).name)
+    set_stress_review(stress_review)
+    set_strip_monosyllables(strip_monosyllables)
+    if accentor is not None:
+        set_keep_hyphens(True)
+        if book_stress_overrides_path:
+            for word, marked in auto_collect_name_stress("\n".join(ch[1] for ch in chapters), accentor,
+                    book_auto_stress_cache_path(book_stress_overrides_path)).items():
+                stress_dict.setdefault(word, marked)
+    endpoint = server_url.rstrip("/") + "/synthesize"
+    for pos, (idx, title, text) in enumerate(selection, 1):
+        if should_stop and should_stop():
+            break
+        reset_stress_context()
+        fingerprint = _params_fingerprint(text, mode="mat_tts", voice=voice,
+            model_revision=MAT_TTS_MODEL_REVISION, stress_engine=stress_engine,
+            stress_dict=stress_dict_digest(stress_dict,text), strip_monosyllables=bool(strip_monosyllables),
+            dialogue_voices=",".join(dialogue_voices) if dialogue_voices else "",
+            attribution=(attribution.get("provider", ""),attribution.get("model", "")) if attribution else "")
+        out_path=outdir/f"{idx:03d}_{sanitize_filename(title)}.wav"
+        if _is_already_done(out_path,fingerprint):
+            if play: (play_fn or play_file)(out_path)
+            if on_progress: on_progress(pos,len(selection),1,1)
+            continue
+        if stress_review: run_stress_review_for_chapter(text,stress_dict,title)
+        groups=resolve_voice_groups(text,voice,dialogue_voices,outdir,attribution=attribution)
+        prepared=[]
+        for group_voice,group_text in groups:
+            group_text=numbers_to_words_ru(normalize_mat_text(group_text))
+            protected,placeholders=apply_stress_dictionary_protected(group_text,stress_dict)
+            marked=restore_stress_placeholders(apply_stress_layers(protected,stress_engine,accentor),placeholders)
+            if strip_monosyllables: marked=strip_monosyllable_stress(marked)
+            prepared.append((group_voice,marked))
+        chunks=_chunk_voice_groups(prepared,140)
+        parts=[]
+        for no,(chunk,chunk_voice) in enumerate(chunks,1):
+            if should_stop and should_stop(): return
+            response=requests.post(endpoint,json={"text":chunk,"gender":chunk_voice,"voice_seed":5005 if chunk_voice=="female" else 7007},timeout=1800)
+            if not response.ok or not response.content.startswith(b"RIFF"):
+                raise RuntimeError(f"Mat-TTS v2, фрагмент {no}/{len(chunks)}: HTTP {response.status_code}: {response.text[:300]}")
+            parts.append(response.content)
+            if on_progress: on_progress(pos,len(selection),no,len(chunks))
+        if not parts: continue
+        with wave.open(str(out_path),"wb") as combined:
+            params=None
+            for data in parts:
+                with wave.open(_io.BytesIO(data),"rb") as part:
+                    current=(part.getnchannels(),part.getsampwidth(),part.getframerate())
+                    if params is None:
+                        params=current; combined.setnchannels(params[0]);combined.setsampwidth(params[1]);combined.setframerate(params[2])
+                    if current!=params: raise RuntimeError("Mat-TTS v2: формат WAV изменился между фрагментами")
+                    combined.writeframes(part.readframes(part.getnframes()))
         _save_fingerprint(out_path,fingerprint)
         if play: (play_fn or play_file)(out_path)
 

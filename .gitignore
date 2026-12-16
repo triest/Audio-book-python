@@ -132,3 +132,10 @@ voxcpm_shtorm_models/
 /_app/CosyVoice3/
 
 /_app/audiobook_output*/
+
+/.venv_mat_tts/
+/mat_tts_v2_models/
+/_dev/mat_probe/
+/_dev/mat_book_checks/
+/_dev/mat_book_checks_v2/
+/_dev/silero_mat_comparison/
